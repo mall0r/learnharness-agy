@@ -1,40 +1,62 @@
-import { execFile, type ExecFileOptions } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+
 import {
 	createAssistantMessageEventStream,
 	createProvider,
 	type Api,
 	type AssistantMessage,
+	type AssistantMessageEventStream,
+	type Message,
 	type Model,
 	type Provider,
 	type SimpleStreamOptions,
+	type StopReason,
 	type StreamFunction,
 	type ToolCall,
+	type ToolResultMessage,
+	type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { toToolDeclaration } from "@earendil-works/pi-ai/utils/transcript";
+
 import { externalCliEnv } from "../../core/auth-env.ts";
-import { ANTIGRAVITY_LABEL, ANTIGRAVITY_PROVIDER } from "../../core/contracts/antigravity.ts";
-import { toClaudeInput } from "../claude-code/transcript.ts";
+import { ANTIGRAVITY_API, ANTIGRAVITY_LABEL, ANTIGRAVITY_PROVIDER } from "../../core/contracts/antigravity.ts";
+import type { LhMessage } from "../../core/native-messages.ts";
+import { configurationForReuse, conversationForReuse } from "../claude-code/reuse-context.ts";
+import { offerWorkerContinuation } from "../worker-request-admission.ts";
+import { AcpClient, AcpRpcError, type AcpPromptResult } from "./acp-client.ts";
 import { getAntigravityBinary } from "./binary.ts";
+import { addLiveSession, getLiveSession, removeLiveSession, type LiveAntigravitySession } from "./live-sessions.ts";
+import {
+	antigravityToolNameFromMcp,
+	createAntigravityToolBridge,
+	type AntigravityPendingToolCall,
+	type AntigravityToolBridge,
+} from "./mcp-bridge.ts";
+import { buildSystemPromptAppend, toAntigravityInput } from "./transcript.ts";
 
 export { getAntigravityBinary } from "./binary.ts";
+export { ANTIGRAVITY_API } from "../../core/contracts/antigravity.ts";
 
-export const ANTIGRAVITY_API = "antigravity-cli";
-
-const AUTH_ERROR_RE = /authentication required|not logged in|login required/i;
-const CLI_TIMEOUT_MS = 300_000;
+const AUTH_ERROR_RE = /authentication required|not logged in|login required|unauthenticated/i;
 const MAX_ERROR_DETAIL = 300;
+
+const ABORT_MESSAGE = "Request was aborted";
+const AUTH_GUIDANCE = "Sign in to your Google account in Antigravity CLI (agy), then try again.";
+const CLI_NOT_FOUND_MESSAGE = "Antigravity CLI (agy) was not found. Install it and sign in with your Google account.";
+const START_FAILED_MESSAGE = "Antigravity CLI failed to start.";
+const REFUSAL_MESSAGE = "The model refused to complete the request.";
 
 const SHARED_MODEL_FIELDS = {
 	api: ANTIGRAVITY_API,
 	provider: ANTIGRAVITY_PROVIDER,
 	baseUrl: "",
-	input: ["text"],
+	input: ["text", "image"] as ("text" | "image")[],
 	reasoning: true,
 	// Pi-required placeholders; server catalog exposes null contextWindow/maxTokens/cost.
+	// Runtime context window is reported dynamically per session via cliContextWindow.
 	contextWindow: 1_000_000,
 	maxTokens: 64_000,
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -58,6 +80,18 @@ export const ANTIGRAVITY_MODELS: readonly Model<Api>[] = [
 		id: "gemini-4-neon",
 		name: "Gemini 4 Neon",
 		thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null },
+	},
+	{
+		...SHARED_MODEL_FIELDS,
+		id: "claude-opus-5-5",
+		name: "Claude Opus 5.5",
+		thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: null },
+	},
+	{
+		...SHARED_MODEL_FIELDS,
+		id: "claude-sonnet-5-5",
+		name: "Claude Sonnet 5.5",
+		thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: null },
 	},
 ];
 
@@ -89,44 +123,7 @@ export function toAntigravityCliModel(
 	return `${model.id}-${effort}`;
 }
 
-const CLI_SETTINGS = JSON.stringify({
-	modelProvider: "",
-	agentMode: "",
-	toolPermission: "strict",
-	allowNonWorkspaceAccess: false,
-	permissions: {
-		deny: [
-			"command(*)",
-			"read_file(*)",
-			"write_file(*)",
-			"read_url(*)",
-			"execute_url(*)",
-			"download_url(*)",
-			"mcp(*)",
-		],
-	},
-});
-
-const OUTPUT_SCHEMA = JSON.stringify({
-	type: "object",
-	properties: {
-		text: { type: "string" },
-		tool_calls: {
-			type: "array",
-			items: {
-				type: "object",
-				properties: {
-					name: { type: "string" },
-					arguments: { type: "string" },
-				},
-				required: ["name", "arguments"],
-			},
-		},
-	},
-	required: ["text", "tool_calls"],
-});
-
-function accountEnvironment(): NodeJS.ProcessEnv {
+export function accountEnvironment(): NodeJS.ProcessEnv {
 	const env = externalCliEnv();
 	for (const name of [
 		"GEMINI_API_KEY",
@@ -143,266 +140,582 @@ function accountEnvironment(): NodeJS.ProcessEnv {
 	return env;
 }
 
+export type SpawnAntigravityOptions = {
+	cwd: string;
+	env: NodeJS.ProcessEnv;
+};
+
+export type SpawnAntigravity = (
+	binary: string,
+	args: string[],
+	options: SpawnAntigravityOptions,
+) => ChildProcessWithoutNullStreams;
+
+const defaultSpawnAntigravity: SpawnAntigravity = (binary, args, options) => spawn(binary, args, {
+	cwd: options.cwd,
+	env: options.env,
+	stdio: ["pipe", "pipe", "pipe"],
+	windowsHide: true,
+});
+
+export function toAntigravityAcpArgs(): string[] {
+	return ["acp", "--stdio", "--process-per-session"];
+}
+
 function sanitizeDetail(raw: string): string {
 	const collapsed = raw.replace(/\s+/g, " ").trim();
 	if (!collapsed) return "";
 	return collapsed.length > MAX_ERROR_DETAIL ? `${collapsed.slice(0, MAX_ERROR_DETAIL - 1)}…` : collapsed;
 }
 
-type RawResultEvent = {
-	event?: unknown;
-	result?: {
-		status?: unknown;
-		error?: unknown;
-		structured_output?: unknown;
-		usage?: {
-			input_tokens?: unknown;
-			output_tokens?: unknown;
-			cache_read_tokens?: unknown;
-			thinking_tokens?: unknown;
-		};
-	};
-};
-
-function parseResultEvents(stdout: string): NonNullable<RawResultEvent["result"]>[] {
-	const results: NonNullable<RawResultEvent["result"]>[] = [];
-	for (const rawLine of stdout.split(/\r?\n/)) {
-		const line = rawLine.trim();
-		if (!line) continue;
-		let parsed: RawResultEvent;
-		try {
-			parsed = JSON.parse(line) as RawResultEvent;
-		} catch {
-			continue;
-		}
-		if (parsed && typeof parsed === "object" && parsed.event === "result" && parsed.result && typeof parsed.result === "object") {
-			results.push(parsed.result);
-		}
-	}
-	return results;
-}
-
-function extractCliErrorDetail(stdout: string, stderr: string): string {
-	for (const result of parseResultEvents(stdout)) {
-		if (typeof result.error === "string" && result.error.trim()) {
-			return sanitizeDetail(result.error);
-		}
-	}
-	return sanitizeDetail(stderr);
-}
-
-export type RunCli = (file: string, args: string[], options: ExecFileOptions, input: string) => Promise<string>;
-
-const runCli: RunCli = (file, args, options, input) => new Promise((resolve, reject) => {
-	const child = execFile(file, args, { ...options, encoding: "utf8" }, (error, stdout, stderr) => {
-		if (!error) {
-			resolve(stdout);
-			return;
-		}
-		const detail = extractCliErrorDetail(stdout ?? "", stderr ?? "");
-		if (AUTH_ERROR_RE.test(detail) || AUTH_ERROR_RE.test(stderr ?? "")) {
-			reject(new Error("Sign in to your Google account in Antigravity CLI (agy), then try again."));
-			return;
-		}
-		if (detail) {
-			reject(new Error(`Antigravity CLI failed: ${detail}`));
-			return;
-		}
-		reject(new Error("Antigravity CLI failed. Check your sign-in, model access, and quota in agy."));
-	});
-	child.stdin?.on("error", () => { /* Process failure is handled by the callback. */ });
-	child.stdin?.end(input);
-});
-
-type ParsedStructuredOutput = {
-	text: string;
-	tool_calls: Array<{ name: string; arguments: string }>;
-};
-
-function isValidStructuredOutput(value: unknown): value is ParsedStructuredOutput {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-	const candidate = value as Record<string, unknown>;
-	if (typeof candidate.text !== "string" || !Array.isArray(candidate.tool_calls)) return false;
-	return candidate.tool_calls.every((entry) =>
-		entry !== null
-		&& typeof entry === "object"
-		&& !Array.isArray(entry)
-		&& typeof (entry as Record<string, unknown>).name === "string"
-		&& typeof (entry as Record<string, unknown>).arguments === "string",
-	);
-}
-
-function parseResult(stdout: string) {
-	const results = parseResultEvents(stdout);
-	if (results.length !== 1) {
-		throw new Error("Antigravity CLI did not return a complete structured response.");
-	}
-	const result = results[0]!;
-	if (result.status !== "SUCCESS") {
-		const detail = typeof result.error === "string" ? sanitizeDetail(result.error) : "";
-		if (AUTH_ERROR_RE.test(detail)) {
-			throw new Error("Sign in to your Google account in Antigravity CLI (agy), then try again.");
-		}
-		throw new Error(detail ? `Antigravity CLI error: ${detail}` : "Antigravity CLI did not return a complete structured response.");
-	}
-	const output = result.structured_output;
-	if (!isValidStructuredOutput(output)) {
-		throw new Error("Antigravity CLI did not return a complete structured response.");
-	}
-	return { output, usage: result.usage };
-}
-
 function tokenCount(value: unknown): number {
 	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
+function formatAntigravityError(error: unknown, stderr = ""): string {
+	if (error instanceof AcpRpcError) {
+		const detail = sanitizeDetail(error.message);
+		if (error.code === -32000 || AUTH_ERROR_RE.test(detail) || AUTH_ERROR_RE.test(stderr)) {
+			return AUTH_GUIDANCE;
+		}
+		return detail ? `Antigravity CLI failed: ${detail}` : "Antigravity CLI failed. Check your sign-in, model access, and quota in agy.";
+	}
+	const message = error instanceof Error ? sanitizeDetail(error.message) : sanitizeDetail(String(error ?? ""));
+	const stderrDetail = sanitizeDetail(stderr);
+	if (AUTH_ERROR_RE.test(message) || AUTH_ERROR_RE.test(stderrDetail)) {
+		return AUTH_GUIDANCE;
+	}
+	if (message) return message.startsWith("Antigravity CLI") ? message : `Antigravity CLI failed: ${message}`;
+	if (stderrDetail) return `Antigravity CLI failed: ${stderrDetail}`;
+	return "Antigravity CLI failed. Check your sign-in, model access, and quota in agy.";
+}
+
+function createOutput(model: Model<Api>): AssistantMessage & Pick<LhMessage, "cliContextWindow"> {
+	return {
+		role: "assistant",
+		content: [],
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+		timestamp: Date.now(),
+	};
+}
+
+class AntigravityTurn {
+	private readonly output: AssistantMessage & Pick<LhMessage, "cliContextWindow">;
+	private openBlock: { type: "thinking" | "text"; index: number } | null = null;
+	started = false;
+	finished = false;
+
+	constructor(
+		private readonly stream: AssistantMessageEventStream,
+		model: Model<Api>,
+	) {
+		this.output = createOutput(model);
+	}
+
+	getMessage(): AssistantMessage {
+		return this.output;
+	}
+
+	setContextWindow(tokens: number | undefined): void {
+		if (!this.finished && tokens !== undefined) this.output.cliContextWindow = tokens;
+	}
+
+	pushThinking(delta: string): void {
+		if (this.finished || !delta) return;
+		this.ensureStarted();
+		if (this.openBlock?.type !== "thinking") {
+			this.closeOpenBlock();
+			const index = this.output.content.length;
+			this.output.content.push({ type: "thinking", thinking: "" });
+			this.openBlock = { type: "thinking", index };
+			this.stream.push({ type: "thinking_start", contentIndex: index, partial: this.output });
+		}
+		const block = this.output.content[this.openBlock.index];
+		if (block?.type !== "thinking") return;
+		block.thinking += delta;
+		this.stream.push({ type: "thinking_delta", contentIndex: this.openBlock.index, delta, partial: this.output });
+	}
+
+	pushText(delta: string): void {
+		if (this.finished || !delta) return;
+		this.ensureStarted();
+		if (this.openBlock?.type !== "text") {
+			this.closeOpenBlock();
+			const index = this.output.content.length;
+			this.output.content.push({ type: "text", text: "" });
+			this.openBlock = { type: "text", index };
+			this.stream.push({ type: "text_start", contentIndex: index, partial: this.output });
+		}
+		const block = this.output.content[this.openBlock.index];
+		if (block?.type !== "text") return;
+		block.text += delta;
+		this.stream.push({ type: "text_delta", contentIndex: this.openBlock.index, delta, partial: this.output });
+	}
+
+	admitToolCalls(calls: AntigravityPendingToolCall[]): void {
+		if (this.finished || calls.length === 0) return;
+		this.ensureStarted();
+		this.closeOpenBlock();
+		for (const call of calls) {
+			const contentIndex = this.output.content.length;
+			const toolCall: ToolCall = {
+				type: "toolCall",
+				id: call.id,
+				name: call.name,
+				arguments: call.arguments,
+			};
+			this.output.content.push(toolCall);
+			this.stream.push({ type: "toolcall_start", contentIndex, partial: this.output });
+			this.stream.push({ type: "toolcall_delta", contentIndex, delta: JSON.stringify(call.arguments), partial: this.output });
+			this.stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: this.output });
+		}
+		this.output.stopReason = "toolUse";
+		this.finished = true;
+		this.stream.push({ type: "done", reason: "toolUse", message: this.output });
+		this.stream.end();
+	}
+
+	finishPrompt(result: AcpPromptResult): void {
+		if (this.finished) return;
+		this.ensureStarted();
+		this.closeOpenBlock();
+
+		const rawStop = typeof result.stopReason === "string" ? result.stopReason : "end_turn";
+		if (rawStop === "cancelled") {
+			this.fail(ABORT_MESSAGE, "aborted");
+			return;
+		}
+		if (rawStop === "refusal") {
+			this.fail(REFUSAL_MESSAGE, "error");
+			return;
+		}
+
+		// Verified live on agy acp 1.5.25:
+		// - inputTokens already excludes cachedReadTokens
+		// - outputTokens already includes thoughtTokens
+		// - totalTokens = inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens
+		const usage = result.usage;
+		const input = tokenCount(usage?.inputTokens);
+		const cacheRead = tokenCount(usage?.cachedReadTokens);
+		const cacheWrite = tokenCount(usage?.cachedWriteTokens);
+		const output = tokenCount(usage?.outputTokens);
+		const reasoning = tokenCount(usage?.thoughtTokens);
+		this.output.usage = {
+			input,
+			output,
+			...(reasoning > 0 ? { reasoning } : {}),
+			cacheRead,
+			cacheWrite,
+			totalTokens: input + cacheRead + cacheWrite + output,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+
+		const stopReason: Extract<StopReason, "stop" | "length"> = rawStop === "max_tokens" ? "length" : "stop";
+		this.output.stopReason = stopReason;
+		this.finished = true;
+		this.stream.push({ type: "done", reason: stopReason, message: this.output });
+		this.stream.end();
+	}
+
+	fail(message: string, reason: "error" | "aborted"): void {
+		if (this.finished) return;
+		this.closeOpenBlock();
+		this.output.stopReason = reason;
+		this.output.errorMessage = message;
+		this.finished = true;
+		this.stream.push({ type: "error", reason, error: this.output });
+		this.stream.end();
+	}
+
+	private ensureStarted(): void {
+		if (this.started) return;
+		this.started = true;
+		this.stream.push({ type: "start", partial: this.output });
+	}
+
+	private closeOpenBlock(): void {
+		if (!this.openBlock) return;
+		const { type, index } = this.openBlock;
+		const block = this.output.content[index];
+		this.openBlock = null;
+		if (type === "thinking" && block?.type === "thinking") {
+			this.stream.push({ type: "thinking_end", contentIndex: index, content: block.thinking, partial: this.output });
+		} else if (type === "text" && block?.type === "text") {
+			this.stream.push({ type: "text_end", contentIndex: index, content: block.text, partial: this.output });
+		}
+	}
+}
+
+class AntigravityProcess implements LiveAntigravitySession {
+	toolCallIds: string[] = [];
+	private client: AcpClient | undefined;
+	private acpSessionId: string | undefined;
+	private contextWindow: number | undefined;
+	private admitted: AntigravityPendingToolCall[] = [];
+	private signal: AbortSignal | undefined;
+	private workerOwner: AbortSignal | undefined;
+	private stopping = false;
+	private cleanedUp = false;
+
+	constructor(
+		private readonly bridge: AntigravityToolBridge | undefined,
+		private readonly cwd: string,
+		private readonly declaredTools: ReadonlySet<string>,
+		private turn: AntigravityTurn,
+		readonly owner: symbol,
+		readonly sessionId: string | undefined,
+		private readonly configuration: unknown,
+		private conversation: unknown[],
+	) {}
+
+	async start(
+		child: ChildProcessWithoutNullStreams,
+		modelId: string,
+		systemPromptAppend: string,
+		promptBlocks: ReturnType<typeof toAntigravityInput>["promptBlocks"],
+		signal: AbortSignal | undefined,
+	): Promise<void> {
+		this.client = new AcpClient(child, {
+			allowToolPermission: (toolName) => {
+				const harnessName = antigravityToolNameFromMcp(toolName);
+				return harnessName !== null && this.declaredTools.has(harnessName);
+			},
+			onThoughtChunk: (text) => {
+				if (!this.stopping) this.turn.pushThinking(text);
+			},
+			onMessageChunk: (text) => {
+				if (!this.stopping) this.turn.pushText(text);
+			},
+			onUsageUpdate: ({ size }) => {
+				if (size !== undefined) {
+					this.contextWindow = size;
+					this.turn.setContextWindow(size);
+				}
+			},
+			onProtocolError: (message) => this.fail(message),
+			onProcessError: (error) => {
+				console.error("Antigravity CLI process failed:", error);
+				this.fail(START_FAILED_MESSAGE);
+			},
+			onClose: (code, stderr) => {
+				if (stderr.trim()) console.error("Antigravity CLI stderr:", stderr.trim());
+				if (!this.turn.finished && !this.stopping) {
+					this.turn.fail(formatAntigravityError(new Error(`Antigravity CLI exited with code ${code}`), stderr), "error");
+				}
+				removeLiveSession(this);
+				this.setSignal(undefined);
+				this.cleanup();
+			},
+		});
+
+		this.setSignal(signal);
+		if (this.stopping) return;
+
+		try {
+			await this.client.initialize();
+			if (this.stopping) return;
+
+			this.acpSessionId = await this.client.createSession({
+				cwd: this.cwd,
+				mcpServers: this.bridge ? [this.bridge.mcpServer] : [],
+				systemPromptAppend,
+			});
+			if (this.stopping) return;
+
+			await this.client.setModel(this.acpSessionId, modelId);
+			if (this.stopping) return;
+
+			const result = await this.client.prompt(this.acpSessionId, promptBlocks);
+			if (this.stopping) return;
+
+			if (!this.turn.finished) {
+				this.turn.finishPrompt(result);
+			}
+			this.kill();
+		} catch (error) {
+			if (this.stopping) return;
+			const stderr = this.client.getStderr();
+			if (this.turn.finished && this.admitted.length > 0) {
+				// Parked process errored while waiting for Pi/learner; retire silently so
+				// the next turn replays cleanly in a fresh ACP session.
+				this.kill();
+				return;
+			}
+			this.turn.fail(formatAntigravityError(error, stderr), "error");
+			this.kill();
+		}
+	}
+
+	onBridgeCall(): void {
+		if (this.stopping || this.turn.finished) return;
+		this.admitPendingCalls();
+	}
+
+	onBridgeError(error: Error): void {
+		this.fail(error.message);
+	}
+
+	onBridgeCancel(call: AntigravityPendingToolCall): void {
+		if (this.stopping) return;
+		if (this.admitted.some((entry) => entry.id === call.id)) {
+			// agy cancelled the held MCP call (e.g. context deadline exceeded while
+			// waiting for a learner answer). Retire this session quietly so the answer
+			// triggers a clean replay in a fresh ACP session.
+			this.kill();
+		}
+	}
+
+	canContinue(owner: symbol, sessionId: string | undefined, configuration: unknown, messages: Message[], results: ToolResultMessage[]): boolean {
+		const conversation = conversationForReuse(messages);
+		return !this.stopping
+			&& owner === this.owner
+			&& !!sessionId
+			&& sessionId === this.sessionId
+			&& isDeepStrictEqual(configuration, this.configuration)
+			&& isDeepStrictEqual(conversation.slice(0, this.conversation.length), this.conversation)
+			&& conversation.length === this.conversation.length + this.admitted.length
+			&& results.length === this.admitted.length
+			&& new Set(results.map((result) => result.toolCallId)).size === results.length
+			&& this.admitted.every((call) => results.some((result) => result.toolCallId === call.id && result.toolName === call.name));
+	}
+
+	continueTurn(turn: AntigravityTurn, messages: Message[], results: ToolResultMessage[], signal: AbortSignal | undefined): void {
+		removeLiveSession(this);
+		const admitted = this.admitted;
+		this.admitted = [];
+		this.toolCallIds = [];
+		this.conversation = structuredClone(conversationForReuse(messages));
+		this.turn = turn;
+		this.turn.setContextWindow(this.contextWindow);
+		this.workerOwner = undefined;
+		this.setSignal(signal);
+		if (this.stopping) return;
+		for (const call of admitted) {
+			const result = results.find((candidate) => candidate.toolCallId === call.id)!;
+			this.bridge?.resolveToolCall(call, result);
+		}
+		this.admitPendingCalls();
+	}
+
+	fail(message: string): void {
+		if (this.stopping) return;
+		if (!this.turn.finished) {
+			this.turn.fail(message, "error");
+		}
+		this.kill();
+	}
+
+	kill(): void {
+		if (this.stopping) return;
+		this.stopping = true;
+		this.workerOwner = undefined;
+		removeLiveSession(this);
+		this.setSignal(undefined);
+		this.client?.close();
+		this.cleanup();
+	}
+
+	private admitPendingCalls(): void {
+		if (this.stopping || this.turn.finished || !this.bridge) return;
+		const calls = this.bridge.takeUnclaimedCalls();
+		if (calls.length === 0) return;
+		this.admitted = calls;
+		this.toolCallIds = calls.map((call) => call.id);
+		this.turn.admitToolCalls(calls);
+		this.conversation.push(...structuredClone(conversationForReuse([this.turn.getMessage()])));
+		if (this.sessionId) {
+			addLiveSession(this);
+			const parkedTurn = this.turn;
+			const request = this.signal;
+			offerWorkerContinuation(request, {
+				message: parkedTurn.getMessage(),
+				handoff: (owner) => {
+					if (this.turn !== parkedTurn || this.signal !== request || this.stopping) return;
+					this.workerOwner = owner;
+					this.setSignal(owner);
+					return () => {
+						if (this.turn === parkedTurn && this.workerOwner === owner) this.kill();
+					};
+				},
+			});
+		} else {
+			// No reusable session scope: return the admitted calls, then tear down so
+			// the next step runs cleanly with transcript replay.
+			this.kill();
+		}
+	}
+
+	private readonly abort = () => {
+		if (this.acpSessionId && !this.stopping) {
+			this.client?.cancel(this.acpSessionId);
+		}
+		if (!this.turn.finished) {
+			this.turn.fail(ABORT_MESSAGE, "aborted");
+		}
+		this.kill();
+	};
+
+	private setSignal(signal: AbortSignal | undefined): void {
+		this.signal?.removeEventListener("abort", this.abort);
+		this.signal = signal;
+		signal?.addEventListener("abort", this.abort, { once: true });
+		if (signal?.aborted) this.abort();
+	}
+
+	private cleanup(): void {
+		if (this.cleanedUp) return;
+		this.cleanedUp = true;
+		Promise.allSettled([
+			this.bridge?.close(),
+			rm(this.cwd, { recursive: true, force: true }),
+		]).catch((error: unknown) => {
+			console.error("Antigravity CLI cleanup failed:", error);
+		});
+	}
+}
+
+function continueLiveSession(
+	turn: AntigravityTurn,
+	owner: symbol,
+	sessionId: string | undefined,
+	configuration: unknown,
+	messages: Message[],
+	signal: AbortSignal | undefined,
+): boolean {
+	const assistantIndex = messages.findLastIndex((message) => message.role === "assistant");
+	const assistant = messages[assistantIndex];
+	if (assistant?.role !== "assistant") return false;
+	const ids = assistant.content.flatMap((block) => (block.type === "toolCall" ? [block.id] : []));
+	const session = getLiveSession(ids, owner, sessionId);
+	if (!(session instanceof AntigravityProcess)) return false;
+	const trailing = messages.slice(assistantIndex + 1);
+	const results = trailing.filter((message) => message.role === "toolResult");
+	if (trailing.length !== results.length || !session.canContinue(owner, sessionId, configuration, messages, results)) {
+		session.kill();
+		return false;
+	}
+	session.continueTurn(turn, messages, results, signal);
+	return true;
+}
+
+async function startAntigravitySession(
+	findBinary: () => string | null,
+	spawnCli: SpawnAntigravity,
+	turn: AntigravityTurn,
+	model: Model<Api>,
+	context: TranscriptContext,
+	options: SimpleStreamOptions | undefined,
+	owner: symbol,
+	configuration: unknown,
+	env: NodeJS.ProcessEnv,
+	cliModel: string,
+): Promise<void> {
+	if (options?.signal?.aborted) {
+		turn.fail(ABORT_MESSAGE, "aborted");
+		return;
+	}
+
+	const binary = findBinary();
+	if (!binary) {
+		turn.fail(CLI_NOT_FOUND_MESSAGE, "error");
+		return;
+	}
+
+	const input = toAntigravityInput(context.messages);
+	const declaredTools = new Set(input.tools.map((tool) => tool.name));
+	const systemPromptAppend = buildSystemPromptAppend(input.systemPrompt, input.tools);
+
+	let processRef: AntigravityProcess | undefined;
+	const bridge = input.tools.length > 0
+		? await createAntigravityToolBridge(input.tools, {
+			onCall: () => processRef?.onBridgeCall(),
+			onError: (error) => processRef?.onBridgeError(error),
+			onCancel: (call) => processRef?.onBridgeCancel(call),
+		})
+		: undefined;
+
+	let cwd: string;
+	try {
+		cwd = await mkdtemp(join(tmpdir(), "antigravity-cwd-"));
+	} catch (error) {
+		await bridge?.close();
+		throw error;
+	}
+
+	if (options?.signal?.aborted) {
+		turn.fail(ABORT_MESSAGE, "aborted");
+		await Promise.allSettled([bridge?.close(), rm(cwd, { recursive: true, force: true })]);
+		return;
+	}
+
+	let child: ChildProcessWithoutNullStreams;
+	try {
+		child = spawnCli(binary, toAntigravityAcpArgs(), { cwd, env });
+	} catch (error) {
+		await Promise.allSettled([bridge?.close(), rm(cwd, { recursive: true, force: true })]);
+		throw error;
+	}
+
+	processRef = new AntigravityProcess(
+		bridge,
+		cwd,
+		declaredTools,
+		turn,
+		owner,
+		options?.sessionId,
+		configuration,
+		structuredClone(conversationForReuse(context.messages)),
+	);
+	await processRef.start(child, cliModel, systemPromptAppend, input.promptBlocks, options?.signal);
+}
+
 export function createAntigravityStream(
 	findBinary: () => string | null = getAntigravityBinary,
-	run: RunCli = runCli,
+	spawnCli: SpawnAntigravity = defaultSpawnAntigravity,
 ): StreamFunction<Api, SimpleStreamOptions> {
+	const owner = Symbol("antigravity stream owner");
+
 	return (model, context, options) => {
 		const stream = createAssistantMessageEventStream();
-		const message: AssistantMessage = {
-			role: "assistant",
-			content: [],
-			api: model.api,
-			provider: model.provider,
-			model: model.id,
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "pending",
-			timestamp: Date.now(),
-		};
-		void (async () => {
-			let cwd: string | undefined;
-			try {
-				options?.signal?.throwIfAborted();
-				const binary = findBinary();
-				if (!binary) throw new Error("Install Antigravity CLI (agy) and sign in with your Google account.");
-				const replay = context.messages.filter((entry) =>
-					entry.role !== "assistant" || (entry.stopReason !== "error" && entry.stopReason !== "aborted"));
-				const { systemPrompt, tools, userContent } = toClaudeInput(replay);
-				if (userContent.some((block) => block.type === "image")) {
-					throw new Error("Antigravity CLI supports text input in LearnHarness.");
-				}
-				const prompt = [
-					systemPrompt,
-					"Follow the LearnHarness transcript below. Use only the LearnHarness tools listed here. Never use Antigravity's own tools.",
-					"Return a JSON object matching the schema: put any learner-facing message in text, and any requested LearnHarness tool calls in tool_calls (each with its exact name and a JSON object encoded as a string in arguments). If you do not need any tools, return an empty tool_calls array [].",
-					JSON.stringify(tools.map(toToolDeclaration)),
-					"<learnharness-transcript>",
-					...userContent.flatMap((block) => block.type === "text" ? [block.text] : []),
-					"</learnharness-transcript>",
-				].join("\n\n");
-				cwd = await mkdtemp(join(tmpdir(), "learnharness-agy-"));
-				const cliModel = toAntigravityCliModel(model, options?.reasoning);
-				const args = [
-					"--input-format", "stream-json",
-					"--output-format", "stream-json",
-					"--disable-slash-commands",
-					"--model", cliModel,
-					"--settings", CLI_SETTINGS,
-					"--json-schema", OUTPUT_SCHEMA,
-				];
-				stream.push({ type: "start", partial: message });
-				const stdout = await run(
-					binary,
-					args,
-					{
-						cwd,
-						env: accountEnvironment(),
-						windowsHide: true,
-						signal: options?.signal,
-						timeout: CLI_TIMEOUT_MS,
-						maxBuffer: 8 * 1024 * 1024,
-						killSignal: "SIGKILL",
-					},
-					`${JSON.stringify({ event: "user", message: { content: prompt } })}\n`,
-				);
-				options?.signal?.throwIfAborted();
-				const { output, usage } = parseResult(stdout);
-				const cacheRead = tokenCount(usage?.cache_read_tokens);
-				const rawInput = tokenCount(usage?.input_tokens);
-				// `agy` includes cache_read_tokens in input_tokens on initial turns,
-				// while follow-up steps may report uncached input directly.
-				const input = rawInput >= cacheRead ? rawInput - cacheRead : rawInput;
-				// `agy`'s output_tokens already includes thinking_tokens (`input_tokens + output_tokens = total_tokens`).
-				const outputTokens = tokenCount(usage?.output_tokens);
-				const hasReasoning = typeof usage?.thinking_tokens === "number"
-					&& Number.isSafeInteger(usage.thinking_tokens)
-					&& usage.thinking_tokens >= 0;
-				Object.assign(message.usage, {
-					input,
-					output: outputTokens,
-					cacheRead,
-					totalTokens: input + cacheRead + outputTokens,
-					...(hasReasoning ? { reasoning: usage.thinking_tokens as number } : {}),
-				});
-				const toolCalls: ToolCall[] = [];
-				for (const requested of output.tool_calls) {
-					if (!requested.name || !tools.some((tool) => tool.name === requested.name)) {
-						throw new Error("Antigravity requested an unavailable LearnHarness tool.");
-					}
-					const parsedArgs: unknown = JSON.parse(requested.arguments);
-					if (!parsedArgs || typeof parsedArgs !== "object" || Array.isArray(parsedArgs)) {
-						throw new Error("Antigravity returned invalid tool arguments.");
-					}
-					toolCalls.push({
-						type: "toolCall",
-						id: randomUUID(),
-						name: requested.name,
-						arguments: parsedArgs as ToolCall["arguments"],
-					});
-				}
-				if (toolCalls.length === 0 && !output.text.trim()) {
-					throw new Error("Antigravity returned an empty response.");
-				}
-				if (output.text.trim()) {
-					message.content.push({ type: "text", text: "" });
-					stream.push({ type: "text_start", contentIndex: 0, partial: message });
-					message.content[0] = { type: "text", text: output.text };
-					stream.push({ type: "text_delta", contentIndex: 0, delta: output.text, partial: message });
-					stream.push({ type: "text_end", contentIndex: 0, content: output.text, partial: message });
-				}
-				for (const toolCall of toolCalls) {
-					const contentIndex = message.content.push(toolCall) - 1;
-					stream.push({ type: "toolcall_start", contentIndex, partial: message });
-					stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: message });
-				}
-				message.stopReason = toolCalls.length > 0 ? "toolUse" : "stop";
-				stream.push({ type: "done", reason: message.stopReason, message });
-			} catch (error) {
-				message.stopReason = options?.signal?.aborted ? "aborted" : "error";
-				message.errorMessage = message.stopReason === "aborted"
-					? "Request was aborted"
-					: error instanceof SyntaxError
-						? "Antigravity returned an invalid response."
-						: error instanceof Error
-							? error.message
-							: "Antigravity request failed.";
-				stream.push({ type: "error", reason: message.stopReason, error: message });
-			} finally {
-				stream.end();
-				if (cwd) await rm(cwd, { recursive: true, force: true }).catch(() => {});
-			}
-		})();
+		const turn = new AntigravityTurn(stream, model);
+		const cliModel = toAntigravityCliModel(model, options?.reasoning);
+		const env = accountEnvironment();
+		const configuration = { request: configurationForReuse(model, context, cliModel), env };
+
+		if (continueLiveSession(turn, owner, options?.sessionId, configuration, context.messages, options?.signal)) {
+			return stream;
+		}
+
+		startAntigravitySession(findBinary, spawnCli, turn, model, context, options, owner, configuration, env, cliModel).catch((error: unknown) => {
+			if (turn.finished) return;
+			console.error("Antigravity CLI turn failed:", error);
+			const aborted = options?.signal?.aborted === true;
+			turn.fail(aborted ? ABORT_MESSAGE : formatAntigravityError(error), aborted ? "aborted" : "error");
+		});
+
 		return stream;
 	};
 }
 
-export function createAntigravityProvider(): Provider {
-	const stream = createAntigravityStream();
+export function createAntigravityProvider(
+	streamSimple: StreamFunction<Api, SimpleStreamOptions> = createAntigravityStream(),
+): Provider {
 	return createProvider({
 		id: ANTIGRAVITY_PROVIDER,
 		name: ANTIGRAVITY_LABEL,
-		auth: { apiKey: { name: ANTIGRAVITY_LABEL, resolve: async () => ({ auth: {}, source: "agy CLI" }) } },
+		auth: { apiKey: { name: "Google Antigravity CLI", resolve: async () => ({ auth: {}, source: "agy CLI" }) } },
 		models: ANTIGRAVITY_MODELS,
-		api: { stream, streamSimple: stream },
+		api: { stream: streamSimple, streamSimple },
 	});
 }

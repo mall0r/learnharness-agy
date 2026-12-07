@@ -7,7 +7,7 @@ import { parseHTML } from "linkedom";
 import { inspectAntigravityInstallation } from "../src/agent/antigravity/installation.ts";
 import { antigravityInstallationResponse } from "../src/server/antigravity.ts";
 import { AntigravitySettings, antigravityStatusLabel } from "../components/settings/antigravity-settings.tsx";
-import type { AntigravityStatus } from "../src/core/contracts/antigravity.ts";
+import { ANTIGRAVITY_MINIMUM_VERSION, type AntigravityStatus } from "../src/core/contracts/antigravity.ts";
 
 const dom = parseHTML("<!doctype html><html><body></body></html>");
 Object.assign(globalThis, {
@@ -32,30 +32,44 @@ afterEach(async () => {
 	globalThis.fetch = originalFetch;
 });
 
-test("inspectAntigravityInstallation parses clean versions and hides missing or unparseable output", async () => {
+test("inspectAntigravityInstallation validates minimum version 1.5.16 and hides missing or unparseable output", async () => {
 	assert.deepEqual(await inspectAntigravityInstallation(() => null, async () => assert.fail("must not run")), {
 		state: "not-found",
 		version: null,
+		minimumVersion: ANTIGRAVITY_MINIMUM_VERSION,
 	});
 	for (const output of ["1.5.25\n", "v1.5.25", "agy 1.5.25", "Antigravity CLI v1.5.25 (abc123)\n", "1.5.25.9"]) {
 		assert.deepEqual(await inspectAntigravityInstallation(() => "/usr/local/bin/agy", async () => output), {
-			state: "available",
+			state: "meets-minimum",
 			version: "1.5.25",
+			minimumVersion: ANTIGRAVITY_MINIMUM_VERSION,
 		}, output);
 	}
+	assert.deepEqual(await inspectAntigravityInstallation(() => "/usr/local/bin/agy", async () => "1.5.16"), {
+		state: "meets-minimum",
+		version: "1.5.16",
+		minimumVersion: ANTIGRAVITY_MINIMUM_VERSION,
+	});
+	assert.deepEqual(await inspectAntigravityInstallation(() => "/usr/local/bin/agy", async () => "1.5.15"), {
+		state: "update-required",
+		version: "1.5.15",
+		minimumVersion: ANTIGRAVITY_MINIMUM_VERSION,
+	});
 	assert.deepEqual(await inspectAntigravityInstallation(() => "/usr/local/bin/agy", async () => "unexpected multiline\noutput"), {
 		state: "version-unchecked",
 		version: null,
+		minimumVersion: ANTIGRAVITY_MINIMUM_VERSION,
 	});
 	assert.deepEqual(await inspectAntigravityInstallation(() => "/usr/local/bin/agy", async () => { throw new Error("boom"); }), {
 		state: "version-unchecked",
 		version: null,
+		minimumVersion: ANTIGRAVITY_MINIMUM_VERSION,
 	});
 });
 
 test("antigravityInstallationResponse enforces same-origin, custom header, and opt-in before probing", async () => {
 	let probes = 0;
-	const status: AntigravityStatus = { state: "available", version: "1.5.25" };
+	const status: AntigravityStatus = { state: "meets-minimum", version: "1.5.25", minimumVersion: ANTIGRAVITY_MINIMUM_VERSION };
 	const inspect = async () => { probes++; return status; };
 
 	const missingHeader = await antigravityInstallationResponse(new Request("http://localhost:3000/api/antigravity"), inspect, () => true);
@@ -104,7 +118,7 @@ test("AntigravitySettings never calls /api/models or /api/antigravity while disa
 		}
 		if (url === "/api/antigravity") {
 			assert.equal(new Headers(init?.headers).get("x-learnharness-antigravity"), "1");
-			return Response.json({ state: "available", version: "1.5.25" });
+			return Response.json({ state: "meets-minimum", version: "1.5.25", minimumVersion: ANTIGRAVITY_MINIMUM_VERSION });
 		}
 		assert.fail(`unexpected fetch: ${method} ${url}`);
 	};
@@ -123,7 +137,8 @@ test("AntigravitySettings never calls /api/models or /api/antigravity while disa
 	await act(async () => toggle.click());
 	assert.equal(toggle.getAttribute("aria-checked"), "true");
 	assert.ok(calls.indexOf("PUT /api/settings/antigravity") < calls.indexOf("GET /api/antigravity"));
-	assert.equal(host.querySelector('[role="status"]')?.textContent, "Version 1.5.25");
+	assert.equal(host.querySelector('[role="status"]')?.textContent, "Version 1.5.25 · meets minimum");
+	assert.match(host.textContent ?? "", new RegExp(`Requires v${ANTIGRAVITY_MINIMUM_VERSION.replaceAll(".", "\\.")}\\+`));
 
 	const checkAgain = host.querySelector<HTMLButtonElement>('[data-testid="antigravity-check-again"]')!;
 	await act(async () => checkAgain.click());
@@ -131,9 +146,10 @@ test("AntigravitySettings never calls /api/models or /api/antigravity while disa
 });
 
 for (const [value, text] of [
-	[{ state: "not-found", version: null }, "Not found"],
-	[{ state: "available", version: "1.5.25" }, "Version 1.5.25"],
-	[{ state: "version-unchecked", version: null }, "CLI found · version could not be checked"],
+	[{ state: "not-found", version: null, minimumVersion: ANTIGRAVITY_MINIMUM_VERSION }, "Not found"],
+	[{ state: "meets-minimum", version: "1.5.25", minimumVersion: ANTIGRAVITY_MINIMUM_VERSION }, "Version 1.5.25 · meets minimum"],
+	[{ state: "update-required", version: "1.5.15", minimumVersion: ANTIGRAVITY_MINIMUM_VERSION }, "Version 1.5.15 · update required"],
+	[{ state: "version-unchecked", version: null, minimumVersion: ANTIGRAVITY_MINIMUM_VERSION }, "CLI found · version could not be checked"],
 	[null, "Could not check installation"],
 ] as const) {
 	test(`antigravityStatusLabel: ${text}`, () => {

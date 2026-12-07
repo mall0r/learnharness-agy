@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ANTIGRAVITY_LABEL, type AntigravityStatus, type UserSettings } from "@/src/core";
+import { ANTIGRAVITY_LABEL, ANTIGRAVITY_MINIMUM_VERSION, type AntigravityStatus, type UserSettings } from "@/src/core";
 import { notifySettingsSaved, useSettingsSaved } from "@/components/settings-signal";
 import { Button } from "@/components/ui/button";
 import { Toggle } from "./controls";
@@ -9,7 +9,8 @@ import { Toggle } from "./controls";
 export function antigravityStatusLabel(status: AntigravityStatus | null): string {
 	switch (status?.state) {
 		case "not-found": return "Not found";
-		case "available": return status.version ? `Version ${status.version}` : "CLI found";
+		case "meets-minimum": return `Version ${status.version} · meets minimum`;
+		case "update-required": return `Version ${status.version} · update required`;
 		case "version-unchecked": return "CLI found · version could not be checked";
 		default: return "Could not check installation";
 	}
@@ -91,7 +92,8 @@ export function AntigravitySettings() {
 			});
 			if (!response.ok) throw new Error("status unavailable");
 			const value = await response.json() as AntigravityStatus;
-			if (!["not-found", "available", "version-unchecked"].includes(value.state)
+			if (!["not-found", "meets-minimum", "update-required", "version-unchecked"].includes(value.state)
+				|| value.minimumVersion !== ANTIGRAVITY_MINIMUM_VERSION
 				|| (value.version !== null && (typeof value.version !== "string" || !/^\d+\.\d+\.\d+$/.test(value.version)))) {
 				throw new Error("invalid status");
 			}
@@ -125,7 +127,7 @@ export function AntigravitySettings() {
 			</div>
 			<p className="text-xs leading-relaxed text-muted-foreground">
 				<strong className="font-medium">Install Antigravity CLI on the machine running LearnHarness and run <code>agy</code> to sign in with your Google account.</strong>{" "}
-				Then pick a Google Antigravity model. Checks installation/version only—not authentication, model access, or quota. Your Google plan determines model access and quota.{" "}
+				Then pick a Google Antigravity model. Checks installation/version only—not authentication, model access, or quota. Your Google plan determines model access and quota. Requires v{ANTIGRAVITY_MINIMUM_VERSION}+.{" "}
 				<a href="https://antigravity.google/docs/getting-started" target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-foreground">Setup ↗</a>
 			</p>
 		</>}

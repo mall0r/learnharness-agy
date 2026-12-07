@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ContextWindowProbe } from "../src/agent/claude-code/context-window.ts";
+import { ANTIGRAVITY_MODELS } from "../src/agent/antigravity/provider.ts";
 import { CLAUDE_CODE_MODELS } from "../src/agent/claude-code/provider.ts";
+import { sideContextWindow } from "../src/server/side-context-budget.ts";
 import { asAgentMessages, cliContextWindowOf, toLlmMessages, type LhMessage } from "../src/core/native-messages.ts";
 import { catalogLimits } from "../components/model-picker.tsx";
 import { contextLimitForModel, formatContextMeasurement } from "../components/stats-bar.tsx";
@@ -92,7 +94,31 @@ test("per-session metadata survives JSON persistence, never borrows older report
 });
 
 test("CLI catalog limits remain unknown and cannot create a global denominator", () => {
-	const models = CLAUDE_CODE_MODELS.map(toModelDto);
+	const models = [...CLAUDE_CODE_MODELS, ...ANTIGRAVITY_MODELS].map(toModelDto);
 	assert(models.every((model) => model.contextWindow === null && model.maxTokens === null));
 	assert.equal(catalogLimits({ models }).size, 0);
+});
+
+test("Antigravity per-session cliContextWindow survives persistence and feeds StatsBar + sideContextWindow", () => {
+	const agyMsg: LhMessage = {
+		id: "agy-assistant",
+		role: "assistant",
+		api: "antigravity-cli",
+		provider: "antigravity",
+		model: "gemini-4-neon",
+		content: [],
+		timestamp: 0,
+		stopReason: "stop",
+		cliContextWindow: 1_048_576,
+		usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 120, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+	};
+	const window = cliContextWindowOf(JSON.parse(JSON.stringify([agyMsg])));
+	assert.deepEqual(window, { model: "antigravity:gemini-4-neon", tokens: 1_048_576 });
+	assert(!("cliContextWindow" in toLlmMessages(asAgentMessages([agyMsg]))[0]!));
+	const catalog = new Map([["antigravity:gemini-4-neon", 1_000_000]]);
+	assert.equal(contextLimitForModel("antigravity:gemini-4-neon", catalog, window), 1_048_576);
+	assert.equal(contextLimitForModel("antigravity:claude-opus-5-5", catalog, window), null);
+	assert.equal(contextLimitForModel("antigravity:gemini-4-neon", catalog, null), null);
+	assert.equal(sideContextWindow([agyMsg], { provider: "antigravity", id: "gemini-4-neon" }, 1_000_000, false), 1_048_576);
+	assert.equal(sideContextWindow([agyMsg], { provider: "antigravity", id: "claude-opus-5-5" }, 1_000_000, false), undefined);
 });

@@ -1,13 +1,27 @@
 import assert from "node:assert/strict";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { existsSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 
+import type { AssistantMessage, AssistantMessageEvent, Message } from "@earendil-works/pi-ai";
+import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+
+import { antigravityLiveIdleTimeoutMs, ANTIGRAVITY_LIVE_IDLE_TIMEOUT_MS } from "../src/agent/antigravity/live-sessions.ts";
 import {
 	ANTIGRAVITY_MODELS,
 	createAntigravityProvider,
 	createAntigravityStream,
+	toAntigravityAcpArgs,
 	toAntigravityCliModel,
+	type SpawnAntigravity,
+	type SpawnAntigravityOptions,
 } from "../src/agent/antigravity/provider.ts";
+import { needsSendToUser } from "../src/agent/tools/send-to-user.ts";
 import { subscriptionLabel } from "../src/core/prices.ts";
 import { isProviderKeyRefusal, providerKeyMissing, sanitizeUserSettings } from "../src/core/settings.ts";
 import { toModelDto } from "../src/server/model-catalog.ts";
@@ -17,45 +31,203 @@ const provider = createAntigravityProvider();
 const hydrogen = provider.getModels().find((m) => m.id === "gemini-4-hydrogen")!;
 const carbon = provider.getModels().find((m) => m.id === "gemini-4-carbon")!;
 const neon = provider.getModels().find((m) => m.id === "gemini-4-neon")!;
-const tools = [
-	{ name: "lookup", description: "Look up a fact", parameters: { type: "object", properties: { query: { type: "string" } } } },
-	{ name: "quiz", description: "Ask a question", parameters: { type: "object", properties: { prompt: { type: "string" } } } },
-];
-const context = normalizeContext({
-	systemPrompt: "Teach using the lookup tool.",
-	tools,
-	messages: [{ role: "user", content: "Look up a fact", timestamp: 1 }],
-});
+const opus = provider.getModels().find((m) => m.id === "claude-opus-5-5")!;
+const sonnet = provider.getModels().find((m) => m.id === "claude-sonnet-5-5")!;
 
-function response(
-	text: string,
-	toolCalls: Array<{ name: string; arguments: string }> = [],
-	usage: Record<string, number> = { input_tokens: 10_415, output_tokens: 657, cache_read_tokens: 8_113, thinking_tokens: 616 },
-) {
-	return [
-		JSON.stringify({ event: "init", init: { cwd: "/tmp/test" } }),
-		JSON.stringify({
-			event: "result",
-			result: {
-				status: "SUCCESS",
-				structured_output: { text, tool_calls: toolCalls },
-				usage,
-			},
-		}),
-	].join("\r\n");
+const TINY_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+const tools = [
+	{ name: "lookup", description: "Look up a fact", parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } },
+	{ name: "quiz", description: "Ask a question", parameters: { type: "object", properties: { prompt: { type: "string" } }, required: ["prompt"] } },
+];
+
+type FakeMcpServer = {
+	name: string;
+	type: string;
+	url: string;
+	headers: Array<{ name: string; value: string }>;
+};
+
+type FakeAcpContext = {
+	send(payload: Record<string, unknown>): void;
+	sendRaw(line: string): void;
+	requestPermission(toolName: string): Promise<string | null>;
+	connectMcp(): Promise<{ client: Client; close(): Promise<void> }>;
+	readonly sessionNewParams: Record<string, unknown>;
+	readonly mcpServers: FakeMcpServer[];
+	readonly modelId: string;
+	readonly cancelled: boolean;
+	readonly onCancel: Promise<void>;
+	readonly killSignal: AbortSignal;
+};
+
+type FakeAcpBehavior = {
+	onInitialize?: (ctx: { send: (p: Record<string, unknown>) => void; id: number | string }) => boolean;
+	onPrompt: (params: { sessionId: string; prompt: unknown[] }, ctx: FakeAcpContext) => Promise<Record<string, unknown> | void>;
+};
+
+function createFakeAcpChild(behavior: FakeAcpBehavior): ChildProcessWithoutNullStreams {
+	const emitter = new EventEmitter();
+	const stdin = new PassThrough();
+	const stdout = new PassThrough();
+	const stderr = new PassThrough();
+	let closed = false;
+	const killController = new AbortController();
+	let nextServerId = 10_000;
+	const serverPending = new Map<number | string, (msg: Record<string, unknown>) => void>();
+
+	const send = (payload: Record<string, unknown>) => {
+		if (!closed) stdout.write(`${JSON.stringify(payload)}\n`);
+	};
+	const sendRaw = (line: string) => {
+		if (!closed) stdout.write(`${line}\n`);
+	};
+
+	const close = (code = 0) => {
+		if (closed) return;
+		closed = true;
+		killController.abort();
+		rl.close();
+		stdout.end();
+		stderr.end();
+		emitter.emit("close", code, null);
+	};
+
+	let sessionNewParams: Record<string, unknown> = {};
+	let mcpServers: FakeMcpServer[] = [];
+	let modelId = "";
+	let cancelled = false;
+	let resolveCancel!: () => void;
+	const onCancel = new Promise<void>((resolve) => { resolveCancel = resolve; });
+
+	const rl = createInterface({ input: stdin });
+	rl.on("line", (line) => {
+		if (!line.trim() || closed) return;
+		const msg = JSON.parse(line) as Record<string, unknown>;
+		if (msg.id !== undefined && msg.method === undefined) {
+			const resolver = serverPending.get(msg.id as number | string);
+			if (resolver) {
+				serverPending.delete(msg.id as number | string);
+				resolver(msg);
+			}
+			return;
+		}
+
+		const id = msg.id as number | string | undefined;
+		const method = msg.method as string | undefined;
+		const params = (msg.params ?? {}) as Record<string, unknown>;
+
+		if (method === "initialize" && id !== undefined) {
+			if (behavior.onInitialize?.({ send, id })) return;
+			send({ jsonrpc: "2.0", id, result: { protocolVersion: 1 } });
+			return;
+		}
+		if (method === "session/new" && id !== undefined) {
+			sessionNewParams = params;
+			mcpServers = Array.isArray(params.mcpServers) ? params.mcpServers as FakeMcpServer[] : [];
+			send({ jsonrpc: "2.0", id, result: { sessionId: "acp_sess_1" } });
+			return;
+		}
+		if (method === "session/set_model" && id !== undefined) {
+			modelId = String(params.modelId ?? "");
+			send({ jsonrpc: "2.0", id, result: {} });
+			return;
+		}
+		if (method === "session/cancel") {
+			cancelled = true;
+			resolveCancel();
+			return;
+		}
+		if (method === "session/prompt" && id !== undefined) {
+			const ctx: FakeAcpContext = {
+				send,
+				sendRaw,
+				requestPermission: (toolName: string) => new Promise((resolve) => {
+					const reqId = nextServerId++;
+					serverPending.set(reqId, (reply) => {
+						const result = reply.result as { outcome?: { outcome?: string; optionId?: string } } | undefined;
+						resolve(result?.outcome?.optionId ?? null);
+					});
+					send({
+						jsonrpc: "2.0",
+						id: reqId,
+						method: "session/request_permission",
+						params: {
+							sessionId: "acp_sess_1",
+							toolCall: { toolCallId: `tc_${reqId}`, name: toolName },
+							options: [
+								{ optionId: "allow", kind: "allow_once", name: "Allow" },
+								{ optionId: "deny", kind: "reject_once", name: "Deny" },
+							],
+						},
+					});
+				}),
+				connectMcp: async () => {
+					const server = mcpServers[0];
+					assert.ok(server, "expected an MCP server config in session/new");
+					const headers = Object.fromEntries(server.headers.map((h) => [h.name, h.value]));
+					const transport = new StreamableHTTPClientTransport(new URL(server.url), {
+						requestInit: { headers },
+					});
+					const client = new Client({ name: "fake-agy", version: "1.5.25" });
+					await client.connect(transport);
+					return {
+						client,
+						close: async () => {
+							await Promise.allSettled([client.close(), transport.close()]);
+						},
+					};
+				},
+				get sessionNewParams() { return sessionNewParams; },
+				get mcpServers() { return mcpServers; },
+				get modelId() { return modelId; },
+				get cancelled() { return cancelled; },
+				onCancel,
+				killSignal: killController.signal,
+			};
+
+			void behavior.onPrompt(
+				{ sessionId: String(params.sessionId ?? ""), prompt: Array.isArray(params.prompt) ? params.prompt : [] },
+				ctx,
+			).then((result) => {
+				if (result !== undefined) send({ jsonrpc: "2.0", id, result });
+			}).catch((error: unknown) => {
+				send({
+					jsonrpc: "2.0",
+					id,
+					error: { code: -32603, message: error instanceof Error ? error.message : String(error) },
+				});
+			});
+		}
+	});
+
+	const child = Object.assign(emitter, {
+		stdin,
+		stdout,
+		stderr,
+		kill: () => {
+			queueMicrotask(() => close(0));
+			return true;
+		},
+	});
+
+	return child as unknown as ChildProcessWithoutNullStreams;
 }
 
-test("toAntigravityCliModel maps base Gemini 4 models and reasoning efforts accurately", () => {
+test("toAntigravityCliModel maps Gemini 4 and Claude 5.5 models and reasoning efforts accurately", () => {
 	assert.equal(toAntigravityCliModel(hydrogen), "gemini-4-hydrogen-medium");
 	assert.equal(toAntigravityCliModel(hydrogen, "low"), "gemini-4-hydrogen-low");
 	assert.equal(toAntigravityCliModel(hydrogen, "xhigh"), "gemini-4-hydrogen-xhigh");
 	assert.equal(toAntigravityCliModel(carbon, "high"), "gemini-4-carbon-high");
 	assert.equal(toAntigravityCliModel(carbon, "xhigh"), "gemini-4-carbon-high");
 	assert.equal(toAntigravityCliModel(neon, "xhigh"), "gemini-4-neon-xhigh");
+	assert.equal(toAntigravityCliModel(opus), "claude-opus-5-5-medium");
+	assert.equal(toAntigravityCliModel(opus, "xhigh"), "claude-opus-5-5-high");
+	assert.equal(toAntigravityCliModel(sonnet, "low"), "claude-sonnet-5-5-low");
 	assert.equal(toAntigravityCliModel({ id: "gemini-4-neon-low" }, "high"), "gemini-4-neon-low");
 });
 
-test("Antigravity uses stdin, strips API/cloud auth env, maps effort slug, avoids double-counting thinking tokens, and supports multiple tool calls", async (t) => {
+test("ACP streams thinking + text deltas incrementally, strips API/cloud env, reports cliContextWindow, and computes ACP usage without double-counting", async (t) => {
 	const forbidden = [
 		"GEMINI_API_KEY",
 		"GOOGLE_API_KEY",
@@ -75,113 +247,456 @@ test("Antigravity uses stdin, strips API/cloud auth env, maps effort slug, avoid
 			else process.env[key] = old;
 		});
 	}
-	const run = createAntigravityStream(() => "/fake/agy", async (file, args, options, input) => {
-		assert.equal(file, "/fake/agy");
-		assert.equal(args[args.indexOf("--model") + 1], "gemini-4-neon-xhigh");
-		assert.ok(!args.join(" ").includes("Look up a fact"));
-		assert.ok(JSON.parse(input).message.content.includes("Look up a fact"));
-		const settings = JSON.parse(args[args.indexOf("--settings") + 1]!);
-		assert.equal(settings.modelProvider, "");
-		assert.ok(settings.permissions.deny.includes("download_url(*)"));
-		assert.ok(args.includes("--disable-slash-commands"));
+
+	let capturedCwd = "";
+	let capturedArgs: string[] = [];
+	let capturedModel = "";
+	let capturedSystemAppend = "";
+
+	const spawnFake: SpawnAntigravity = (binary, args, options: SpawnAntigravityOptions) => {
+		assert.equal(binary, "/fake/agy");
+		capturedArgs = args;
+		capturedCwd = options.cwd;
+		assert.ok(existsSync(options.cwd));
 		for (const key of forbidden) {
-			assert.equal(options.env?.[key], undefined, `${key} must not reach agy`);
+			assert.equal(options.env[key], undefined, `${key} must not reach agy`);
 		}
-		return response("Checking two things.", [
-			{ name: "lookup", arguments: '{"query":"tree"}' },
-			{ name: "quiz", arguments: '{"prompt":"What is a tree?"}' },
-		]);
+		return createFakeAcpChild({
+			async onPrompt(_params, ctx) {
+				capturedModel = ctx.modelId;
+				const meta = ctx.sessionNewParams._meta as { antigravity?: { systemPrompt?: { append?: string } } };
+				capturedSystemAppend = meta?.antigravity?.systemPrompt?.append ?? "";
+				assert.equal(ctx.mcpServers.length, 0, "text-only turn should not start an HTTP MCP server");
+
+				ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "usage_update", used: 4200, size: 1_048_576 } } });
+				ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Step 1. " } } } });
+				ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Step 2." } } } });
+				ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello " } } } });
+				ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "world!" } } } });
+
+				return {
+					stopReason: "end_turn",
+					usage: {
+						inputTokens: 12_562,
+						cachedReadTokens: 8_341,
+						cachedWriteTokens: 0,
+						outputTokens: 127,
+						thoughtTokens: 72,
+						totalTokens: 21_030,
+					},
+				};
+			},
+		});
+	};
+
+	const context = normalizeContext({
+		systemPrompt: "Be a great tutor.",
+		tools: [],
+		messages: [{ role: "user", content: "Explain recursion.", timestamp: 1 }],
 	});
-	const result = await (await run(neon, context, { reasoning: "xhigh" })).result();
-	assert.equal(result.stopReason, "toolUse");
-	assert.equal(result.content.length, 3);
-	assert.deepEqual(result.content[0], { type: "text", text: "Checking two things." });
-	const firstCall = result.content[1];
-	const secondCall = result.content[2];
-	assert.ok(firstCall?.type === "toolCall" && secondCall?.type === "toolCall");
-	assert.equal(firstCall.name, "lookup");
-	assert.deepEqual(firstCall.arguments, { query: "tree" });
-	assert.equal(secondCall.name, "quiz");
-	assert.deepEqual(secondCall.arguments, { prompt: "What is a tree?" });
-	assert.notEqual(firstCall.id, secondCall.id);
-	// input_tokens (10415) includes cache_read_tokens (8113) -> uncached input = 2302;
-	// output_tokens (657) already includes thinking_tokens (616) -> total = 10415 + 657 = 11072 (not 11688).
-	assert.equal(result.usage.input, 2_302);
-	assert.equal(result.usage.cacheRead, 8_113);
-	assert.equal(result.usage.output, 657);
-	assert.equal(result.usage.totalTokens, 11_072);
-	assert.equal((result.usage as { reasoning?: number }).reasoning, 616);
-	assert.equal(result.usage.cost.total, 0);
+
+	const stream = createAntigravityStream(() => "/fake/agy", spawnFake)(neon, context, { reasoning: "xhigh" });
+	const events: AssistantMessageEvent[] = [];
+	for await (const event of stream) events.push(event);
+
+	assert.deepEqual(capturedArgs, toAntigravityAcpArgs());
+	assert.equal(capturedModel, "gemini-4-neon-xhigh");
+	assert.match(capturedSystemAppend, /Be a great tutor\./);
+	assert.match(capturedSystemAppend, /No tools are available/);
+
+	const types = events.map((e) => e.type);
+	assert.deepEqual(types, [
+		"start",
+		"thinking_start",
+		"thinking_delta",
+		"thinking_delta",
+		"thinking_end",
+		"text_start",
+		"text_delta",
+		"text_delta",
+		"text_end",
+		"done",
+	]);
+
+	const done = events.at(-1);
+	assert.equal(done?.type, "done");
+	const msg = done.message as AssistantMessage & { cliContextWindow?: number };
+	assert.equal(msg.stopReason, "stop");
+	assert.equal(msg.cliContextWindow, 1_048_576);
+	assert.deepEqual(msg.content, [
+		{ type: "thinking", thinking: "Step 1. Step 2." },
+		{ type: "text", text: "Hello world!" },
+	]);
+	// ACP inputTokens (12562) already excludes cachedReadTokens (8341),
+	// and outputTokens (127) already includes thoughtTokens (72).
+	assert.equal(msg.usage.input, 12_562);
+	assert.equal(msg.usage.cacheRead, 8_341);
+	assert.equal(msg.usage.cacheWrite, 0);
+	assert.equal(msg.usage.output, 127);
+	assert.equal((msg.usage as { reasoning?: number }).reasoning, 72);
+	assert.equal(msg.usage.totalTokens, 21_030);
 	assert.equal(subscriptionLabel(`${neon.provider}:${neon.id}`), "Google Antigravity");
+
+	// Allow async rm cleanup to settle.
+	await new Promise((r) => setTimeout(r, 20));
+	assert.equal(existsSync(capturedCwd), false);
 });
 
-test("Antigravity handles uncached input smaller than cache_read_tokens without underflowing to zero", async () => {
-	const run = createAntigravityStream(() => "/fake/agy", async () =>
-		response("Done", [], { input_tokens: 278, output_tokens: 4, cache_read_tokens: 30_214, thinking_tokens: 0 }));
-	const result = await (await run(hydrogen, context)).result();
-	assert.equal(result.stopReason, "stop");
-	assert.equal(result.usage.input, 278);
-	assert.equal(result.usage.cacheRead, 30_214);
-	assert.equal(result.usage.output, 4);
-	assert.equal(result.usage.totalTokens, 30_496);
+test("ACP forwards native image blocks in single-turn prompts and multi-turn replays", async () => {
+	const receivedPrompts: unknown[][] = [];
+	const spawnFake: SpawnAntigravity = () => createFakeAcpChild({
+		async onPrompt(params) {
+			receivedPrompts.push(params.prompt);
+			return { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 10, totalTokens: 110 } };
+		},
+	});
+
+	const streamFn = createAntigravityStream(() => "/fake/agy", spawnFake);
+
+	// 1. Single-turn prompt with text + image
+	const singleCtx = normalizeContext({
+		systemPrompt: "Inspect the image.",
+		tools: [],
+		messages: [{
+			role: "user",
+			content: [
+				{ type: "text", text: "What color is this pixel?" },
+				{ type: "image", data: TINY_PNG_B64, mimeType: "image/png" },
+			],
+			timestamp: 1,
+		}],
+	});
+	const res1 = await streamFn(hydrogen, singleCtx).result();
+	assert.equal(res1.stopReason, "stop");
+	assert.deepEqual(receivedPrompts[0], [
+		{ type: "text", text: "What color is this pixel?" },
+		{ type: "image", data: TINY_PNG_B64, mimeType: "image/png" },
+	]);
+
+	// 2. Multi-turn replay preserving images in user + toolResult messages
+	const replayMessages: Message[] = [
+		{ role: "user", content: [{ type: "text", text: "See sketch" }, { type: "image", data: TINY_PNG_B64, mimeType: "image/png" }], timestamp: 1 },
+		{
+			role: "assistant",
+			api: "antigravity-cli",
+			provider: "antigravity",
+			model: "gemini-4-hydrogen",
+			content: [{ type: "toolCall", id: "call_1", name: "lookup", arguments: { query: "sketch" } }],
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "toolUse",
+			timestamp: 2,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "call_1",
+			toolName: "lookup",
+			content: [{ type: "text", text: "Rendered image" }, { type: "image", data: TINY_PNG_B64, mimeType: "image/png" }],
+			isError: false,
+			timestamp: 3,
+		},
+	];
+	const replayCtx = normalizeContext({ systemPrompt: "Inspect.", tools, messages: replayMessages });
+	const res2 = await streamFn(hydrogen, replayCtx).result();
+	assert.equal(res2.stopReason, "stop");
+	assert.equal(receivedPrompts[1]?.filter((b) => (b as { type?: string }).type === "image").length, 2);
 });
 
-test("Antigravity rejects undeclared tools, invalid arguments, empty responses, image blocks, and incomplete results", async () => {
-	for (const stdout of [
-		response("", [{ name: "run_command", arguments: "{}" }]),
-		response("", [{ name: "lookup", arguments: "[]" }]),
-		response("   ", []),
-		'{"event":"init"}',
-		"",
-	]) {
-		const run = createAntigravityStream(() => "/fake/agy", async () => stdout);
-		const result = await (await run(hydrogen, context)).result();
-		assert.equal(result.stopReason, "error");
-		assert.deepEqual(result.content, []);
+test("ACP + MCP bridges sequential tool calls on ONE live session, enforces Bearer auth & strict tool permissions, and forwards toolResult images", async () => {
+	let spawns = 0;
+	let unauthorizedStatus = 0;
+	const permissionDecisions: Record<string, string | null> = {};
+	let toolAResultContent: unknown[] = [];
+
+	const spawnFake: SpawnAntigravity = () => {
+		spawns++;
+		return createFakeAcpChild({
+			async onPrompt(_params, ctx) {
+				ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "usage_update", used: 5000, size: 1_048_576 } } });
+
+				// Verify unauthenticated HTTP request to the loopback MCP bridge gets 401.
+				const badResp = await fetch(ctx.mcpServers[0]!.url, {
+					method: "POST",
+					headers: { "Content-Type": "application/json", Authorization: "Bearer wrong-token" },
+					body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+				});
+				unauthorizedStatus = badResp.status;
+
+				// Verify strict permission policy: built-in & undeclared MCP tools are DENIED; declared MCP tools are ALLOWED.
+				permissionDecisions.run_command = await ctx.requestPermission("run_command");
+				permissionDecisions.read_file = await ctx.requestPermission("read_file");
+				permissionDecisions.undeclared = await ctx.requestPermission("mcp_learnharness_secret_tool");
+				permissionDecisions.lookup = await ctx.requestPermission("mcp_learnharness_lookup");
+
+				const mcp = await ctx.connectMcp();
+				try {
+					const listed = await mcp.client.listTools();
+					assert.deepEqual(listed.tools.map((t) => t.name), ["lookup", "quiz"]);
+
+					// Tool call #1: lookup (held until Pi resolves via continueTurn)
+					ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Need lookup first." } } } });
+					const result1 = await mcp.client.callTool({ name: "lookup", arguments: { query: "trees" } });
+					toolAResultContent = result1.content as unknown[];
+
+					// Tool call #2: quiz on the SAME live ACP session
+					permissionDecisions.quiz = await ctx.requestPermission("mcp_learnharness_quiz");
+					ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Now a quick check." } } } });
+					const result2 = await mcp.client.callTool({ name: "quiz", arguments: { prompt: "What is depth?" } });
+					assert.equal((result2.content as Array<{ text?: string }>)[0]?.text, "Learner answered: height");
+
+					ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Correct!" } } } });
+					return {
+						stopReason: "end_turn",
+						usage: { inputTokens: 900, cachedReadTokens: 8_100, cachedWriteTokens: 0, outputTokens: 150, thoughtTokens: 40, totalTokens: 9_150 },
+					};
+				} finally {
+					await mcp.close();
+				}
+			},
+		});
+	};
+
+	const streamFn = createAntigravityStream(() => "/fake/agy", spawnFake);
+	const sessionId = "chat_live_reuse_1";
+	const baseMessages: Message[] = [{ role: "user", content: "Teach me trees.", timestamp: 1 }];
+
+	// Step 1: emits thinking + toolCall(lookup) and parks the live ACP session
+	const step1 = await streamFn(neon, normalizeContext({ systemPrompt: "Teach.", tools, messages: baseMessages }), { sessionId, reasoning: "high" }).result();
+	assert.equal(step1.stopReason, "toolUse");
+	assert.equal((step1 as AssistantMessage & { cliContextWindow?: number }).cliContextWindow, 1_048_576);
+	const call1 = step1.content.find((b) => b.type === "toolCall");
+	assert.ok(call1?.type === "toolCall" && call1.name === "lookup");
+	assert.deepEqual(call1.arguments, { query: "trees" });
+
+	// Step 2: Pi returns toolResult (with text + image) -> resumes SAME live ACP session!
+	const messages2: Message[] = [
+		...baseMessages,
+		step1,
+		{
+			role: "toolResult",
+			toolCallId: call1.id,
+			toolName: "lookup",
+			content: [{ type: "text", text: "Found diagram" }, { type: "image", data: TINY_PNG_B64, mimeType: "image/png" }],
+			isError: false,
+			timestamp: 2,
+		},
+	];
+	const step2 = await streamFn(neon, normalizeContext({ systemPrompt: "Teach.", tools, messages: messages2 }), { sessionId, reasoning: "high" }).result();
+	assert.equal(step2.stopReason, "toolUse");
+	assert.equal((step2 as AssistantMessage & { cliContextWindow?: number }).cliContextWindow, 1_048_576);
+	const call2 = step2.content.find((b) => b.type === "toolCall");
+	assert.ok(call2?.type === "toolCall" && call2.name === "quiz");
+
+	// Step 3: Pi returns learner answer -> finishes SAME live ACP session with warm cache usage!
+	const messages3: Message[] = [
+		...messages2,
+		step2,
+		{
+			role: "toolResult",
+			toolCallId: call2.id,
+			toolName: "quiz",
+			content: [{ type: "text", text: "Learner answered: height" }],
+			isError: false,
+			timestamp: 3,
+		},
+	];
+	const step3 = await streamFn(neon, normalizeContext({ systemPrompt: "Teach.", tools, messages: messages3 }), { sessionId, reasoning: "high" }).result();
+	assert.equal(step3.stopReason, "stop");
+	assert.deepEqual(step3.content, [{ type: "text", text: "Correct!" }]);
+	assert.equal(step3.usage.cacheRead, 8_100);
+	assert.equal(step3.usage.input, 900);
+	assert.equal(step3.usage.output, 150);
+	assert.equal(step3.usage.totalTokens, 9_150);
+
+	assert.equal(spawns, 1, "all 3 Pi steps must reuse the single warm ACP session");
+	assert.equal(unauthorizedStatus, 401);
+	assert.deepEqual(permissionDecisions, {
+		run_command: "deny",
+		read_file: "deny",
+		undeclared: "deny",
+		lookup: "allow",
+		quiz: "allow",
+	});
+	assert.deepEqual(toolAResultContent, [
+		{ type: "text", text: "Found diagram" },
+		{ type: "image", data: TINY_PNG_B64, mimeType: "image/png" },
+	]);
+});
+
+test("Parked ACP session retires cleanly on idle timeout and falls back to fresh session replay", async (t) => {
+	const previousTimeout = antigravityLiveIdleTimeoutMs.current;
+	antigravityLiveIdleTimeoutMs.current = 40;
+	t.after(() => { antigravityLiveIdleTimeoutMs.current = previousTimeout; });
+
+	let spawns = 0;
+	let replaySeen = "";
+	const spawnFake: SpawnAntigravity = () => {
+		const id = ++spawns;
+		return createFakeAcpChild({
+			async onPrompt(params, ctx) {
+				if (id === 1) {
+					const mcp = await ctx.connectMcp();
+					try {
+						await mcp.client.callTool({ name: "quiz", arguments: { prompt: "Wait for learner" } }, undefined, { signal: ctx.killSignal });
+					} catch {
+						/* Bridge/process closes when idle timeout kills parked session. */
+					} finally {
+						await mcp.close();
+					}
+					return;
+				}
+				replaySeen = params.prompt.map((b) => (b as { text?: string }).text ?? "").join("\n");
+				ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Replayed cleanly!" } } } });
+				return { stopReason: "end_turn", usage: { inputTokens: 500, outputTokens: 20, totalTokens: 520 } };
+			},
+		});
+	};
+
+	const streamFn = createAntigravityStream(() => "/fake/agy", spawnFake);
+	const sessionId = "chat_idle_timeout";
+	const initial: Message[] = [{ role: "user", content: "Quiz me.", timestamp: 1 }];
+	const step1 = await streamFn(carbon, normalizeContext({ systemPrompt: "Teach.", tools, messages: initial }), { sessionId }).result();
+	assert.equal(step1.stopReason, "toolUse");
+	const call = step1.content[0];
+	assert.ok(call?.type === "toolCall");
+
+	// Wait past the 40ms idle timeout so parked session retires before learner replies.
+	await new Promise((r) => setTimeout(r, 90));
+
+	const step2 = await streamFn(
+		carbon,
+		normalizeContext({
+			systemPrompt: "Teach.",
+			tools,
+			messages: [
+				...initial,
+				step1,
+				{ role: "toolResult", toolCallId: call.id, toolName: "quiz", content: [{ type: "text", text: "My delayed answer" }], isError: false, timestamp: 2 },
+			],
+		}),
+		{ sessionId },
+	).result();
+
+	assert.equal(spawns, 2);
+	assert.equal(step2.stopReason, "stop");
+	assert.deepEqual(step2.content, [{ type: "text", text: "Replayed cleanly!" }]);
+	assert.match(replaySeen, /My delayed answer/);
+	assert.equal(ANTIGRAVITY_LIVE_IDLE_TIMEOUT_MS, 120_000);
+});
+
+test("MCP cancellation (notifications/cancelled) while parked retires cleanly and replays on learner answer", async () => {
+	let spawns = 0;
+	const spawnFake: SpawnAntigravity = () => {
+		const id = ++spawns;
+		return createFakeAcpChild({
+			async onPrompt(_params, ctx) {
+				if (id === 1) {
+					const mcp = await ctx.connectMcp();
+					const ac = new AbortController();
+					setTimeout(() => ac.abort(), 30);
+					try {
+						await mcp.client.callTool({ name: "quiz", arguments: { prompt: "Slow question" } }, undefined, { signal: ac.signal });
+					} catch {
+						/* Expected MCP cancellation */
+					} finally {
+						await mcp.close();
+					}
+					return { stopReason: "end_turn" };
+				}
+				ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Recovered after cancel" } } } });
+				return { stopReason: "end_turn", usage: { inputTokens: 200, outputTokens: 15, totalTokens: 215 } };
+			},
+		});
+	};
+
+	const streamFn = createAntigravityStream(() => "/fake/agy", spawnFake);
+	const sessionId = "chat_mcp_cancel";
+	const initial: Message[] = [{ role: "user", content: "Start.", timestamp: 1 }];
+	const step1 = await streamFn(carbon, normalizeContext({ systemPrompt: "Teach.", tools, messages: initial }), { sessionId }).result();
+	assert.equal(step1.stopReason, "toolUse");
+	const call = step1.content[0];
+	assert.ok(call?.type === "toolCall");
+
+	// Wait for fake agy to abort its MCP tools/call (simulating 180s context deadline exceeded).
+	await new Promise((r) => setTimeout(r, 80));
+
+	const step2 = await streamFn(
+		carbon,
+		normalizeContext({
+			systemPrompt: "Teach.",
+			tools,
+			messages: [
+				...initial,
+				step1,
+				{ role: "toolResult", toolCallId: call.id, toolName: "quiz", content: [{ type: "text", text: "Late answer" }], isError: false, timestamp: 2 },
+			],
+		}),
+		{ sessionId },
+	).result();
+
+	assert.equal(spawns, 2);
+	assert.equal(step2.stopReason, "stop");
+	assert.deepEqual(step2.content, [{ type: "text", text: "Recovered after cancel" }]);
+});
+
+test("AbortSignal sends session/cancel and aborts cleanly; pre-aborted signal never spawns CLI", async () => {
+	let spawns = 0;
+	let sawCancel = false;
+	const spawnFake: SpawnAntigravity = () => {
+		spawns++;
+		return createFakeAcpChild({
+			async onPrompt(_params, ctx) {
+				ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Working..." } } } });
+				await ctx.onCancel;
+				sawCancel = ctx.cancelled;
+			},
+		});
+	};
+
+	const streamFn = createAntigravityStream(() => "/fake/agy", spawnFake);
+	const ctx = normalizeContext({ systemPrompt: "Teach.", tools: [], messages: [{ role: "user", content: "Hi", timestamp: 1 }] });
+
+	const preAborted = await streamFn(hydrogen, ctx, { signal: AbortSignal.abort() }).result();
+	assert.equal(preAborted.stopReason, "aborted");
+	assert.equal(spawns, 0);
+
+	const controller = new AbortController();
+	const live = streamFn(hydrogen, ctx, { signal: controller.signal });
+	for await (const event of live) {
+		if (event.type === "thinking_delta") controller.abort();
 	}
-
-	const imageContext = normalizeContext({
-		systemPrompt: "Teach.",
-		tools,
-		messages: [{ role: "user", content: [{ type: "image", mimeType: "image/png", data: "AA==" }], timestamp: 1 }],
-	});
-	const runImage = createAntigravityStream(() => "/fake/agy", async () => {
-		assert.fail("must reject image before spawning CLI");
-	});
-	const imageResult = await (await runImage(hydrogen, imageContext)).result();
-	assert.equal(imageResult.stopReason, "error");
-	assert.match(imageResult.errorMessage ?? "", /text input/i);
+	const final = await live.result();
+	assert.equal(final.stopReason, "aborted");
+	assert.equal(spawns, 1);
+	assert.equal(sawCancel, true);
 });
 
-test("Antigravity surfaces CLI result.error details and auth errors cleanly", async () => {
-	const quotaRun = createAntigravityStream(() => "/fake/agy", async () =>
-		JSON.stringify({ event: "result", result: { status: "ERROR", error: "model unavailable for your plan" } }));
-	const quota = await (await quotaRun(carbon, context)).result();
-	assert.equal(quota.stopReason, "error");
-	assert.match(quota.errorMessage ?? "", /model unavailable for your plan/);
+test("ACP maps -32000 auth errors, missing binary, and malformed stdout lines cleanly", async () => {
+	const ctx = normalizeContext({ systemPrompt: "Teach.", tools: [], messages: [{ role: "user", content: "Hi", timestamp: 1 }] });
 
-	const authRun = createAntigravityStream(() => "/fake/agy", async () =>
-		JSON.stringify({ event: "result", result: { status: "ERROR", error: "Authentication required" } }));
-	const auth = await (await authRun(carbon, context)).result();
-	assert.equal(auth.stopReason, "error");
-	assert.match(auth.errorMessage ?? "", /Sign in to your Google account/i);
+	const missingRes = await createAntigravityStream(() => null)(carbon, ctx).result();
+	assert.equal(missingRes.stopReason, "error");
+	assert.match(missingRes.errorMessage ?? "", /not found/i);
+
+	const authRes = await createAntigravityStream(() => "/fake/agy", () => createFakeAcpChild({
+		onInitialize: ({ send, id }) => {
+			send({ jsonrpc: "2.0", id, error: { code: -32000, message: "Authentication required" } });
+			return true;
+		},
+		async onPrompt() {},
+	}))(carbon, ctx).result();
+	assert.equal(authRes.stopReason, "error");
+	assert.match(authRes.errorMessage ?? "", /Sign in to your Google account/i);
+
+	const malformedRes = await createAntigravityStream(() => "/fake/agy", () => createFakeAcpChild({
+		async onPrompt(_params, ctx) {
+			ctx.sendRaw("not-valid-json");
+		},
+	}))(carbon, ctx).result();
+	assert.equal(malformedRes.stopReason, "error");
+	assert.match(malformedRes.errorMessage ?? "", /malformed ACP output/i);
 });
 
-test("Antigravity returns text, and a cancelled request does not launch the CLI", async () => {
-	let launches = 0;
-	const run = createAntigravityStream(() => "/fake/agy", async () => {
-		launches++;
-		return response("Answer");
-	});
-	const cancelled = await (await run(hydrogen, context, { signal: AbortSignal.abort() })).result();
-	assert.equal(cancelled.stopReason, "aborted");
-	assert.equal(launches, 0);
-	const result = await (await run(hydrogen, context)).result();
-	assert.equal(result.stopReason, "stop");
-	assert.deepEqual(result.content, [{ type: "text", text: "Answer" }]);
-});
-
-test("Antigravity settings, refusals, and model DTO contracts match LearnHarness invariants", () => {
+test("Antigravity contracts, settings, refusal, model DTOs, and send_to_user routing match LearnHarness invariants", () => {
 	assert.deepEqual(SETTINGS_SECTIONS.antigravity({ enabled: true }), { ok: true, settings: { enabled: true } });
 	assert.equal(SETTINGS_SECTIONS.antigravity({ enabled: "yes" }).ok, false);
 	assert.deepEqual(sanitizeUserSettings({ version: 1, antigravity: { enabled: true } })?.antigravity, { enabled: true });
@@ -189,11 +704,16 @@ test("Antigravity settings, refusals, and model DTO contracts match LearnHarness
 	const refusal = providerKeyMissing("antigravity", ["strong"]);
 	assert.ok(isProviderKeyRefusal(refusal.error));
 	assert.match(refusal.error, /Google Antigravity is unavailable/);
+	assert.equal(ANTIGRAVITY_MODELS.length, 5);
 	for (const model of ANTIGRAVITY_MODELS) {
 		const dto = toModelDto(model);
 		assert.equal(dto.cost, null);
 		assert.equal(dto.contextWindow, null);
 		assert.equal(dto.maxTokens, null);
 		assert.equal(dto.reasoning, true);
+		assert.deepEqual(dto.input, ["text", "image"]);
 	}
+	assert.equal(needsSendToUser(opus), true);
+	assert.equal(needsSendToUser(sonnet), true);
+	assert.equal(needsSendToUser(neon), false);
 });

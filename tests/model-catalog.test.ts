@@ -441,14 +441,18 @@ function withAntigravityInstalled(installed: boolean, fn: () => void, enabled = 
 }
 
 describe("the antigravity provider (external CLI sign-in, no LearnHarness key)", () => {
-	it("modelCatalog() lists Gemini 4 models with null cost/contextWindow when enabled and installed", () => {
+	it("modelCatalog() lists Gemini 4 and Claude 5.5 models with image input and null cost/contextWindow when enabled and installed", () => {
 		withAntigravityInstalled(true, () => {
 			const agyModels = modelCatalog().models.filter((m) => m.provider === "antigravity");
-			assert.deepEqual(agyModels.map((m) => m.id), ["gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon"]);
+			assert.deepEqual(
+				agyModels.map((m) => m.id),
+				["claude-opus-5-5", "claude-sonnet-5-5", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon"],
+			);
 			for (const entry of agyModels) {
 				assert.equal(entry.cost, null);
 				assert.equal(entry.contextWindow, null);
 				assert.equal(entry.maxTokens, null);
+				assert.deepEqual(entry.input, ["text", "image"]);
 			}
 		});
 	});
@@ -456,6 +460,7 @@ describe("the antigravity provider (external CLI sign-in, no LearnHarness key)",
 	it("catalogContextLimits() never advertises placeholder Antigravity limits", () => {
 		withAntigravityInstalled(true, () => {
 			assert.equal(catalogContextLimits().has("antigravity:gemini-4-neon"), false);
+			assert.equal(catalogContextLimits().has("antigravity:claude-opus-5-5"), false);
 		});
 	});
 
