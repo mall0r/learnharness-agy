@@ -68,9 +68,9 @@ describe("the model catalog projection", () => {
 			assert.equal(typeof m.id, "string");
 			assert.equal(typeof m.name, "string");
 			assert.ok(Array.isArray(m.supportedLevels));
-			if (m.provider === "claude-code") assert.equal(m.cost, null);
+			if (m.provider === "claude-code" || m.provider === "antigravity") assert.equal(m.cost, null);
 			else assert.ok(m.cost && typeof m.cost.input === "number" && typeof m.cost.output === "number");
-			if (m.provider === "claude-code") assert.equal(m.contextWindow, null);
+			if (m.provider === "claude-code" || m.provider === "antigravity") assert.equal(m.contextWindow, null);
 			else assert.ok(m.contextWindow !== null && m.contextWindow > 0);
 		}
 		const glm = models.find((m) => m.id === "z-ai/glm-5.3-flash");
@@ -413,6 +413,67 @@ describe("the claude-code provider (native CLI authentication, no LearnHarness k
 			assert.equal(catalogProviders().find((p) => p.id === "claude-code")?.keyPresent, false);
 			assert(!modelCatalog().models.some((m) => m.provider === "claude-code"));
 			assert.equal(validateChatSettings({ model: { provider: "claude-code", id: "sonnet" } }).ok, false);
+		}, false);
+	});
+});
+
+function withAntigravityInstalled(installed: boolean, fn: () => void, enabled = true): void {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-catalog-"));
+	const saved = { PATH: process.env.PATH, HOME: process.env.HOME };
+	const settings = readSettings();
+	writeSettings({ ...(settings ?? { version: 1 }), antigravity: { enabled } });
+
+	if (installed) fs.writeFileSync(path.join(dir, process.platform === "win32" ? "agy.exe" : "agy"), "#!/bin/sh\n", { mode: 0o755 });
+	process.env.PATH = dir;
+	process.env.HOME = dir;
+
+	try {
+		fn();
+	} finally {
+		for (const [name, value] of Object.entries(saved)) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+		if (settings) writeSettings(settings);
+		else fs.rmSync(SETTINGS_FILE, { force: true });
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+describe("the antigravity provider (external CLI sign-in, no LearnHarness key)", () => {
+	it("modelCatalog() lists Gemini 4 models with null cost/contextWindow when enabled and installed", () => {
+		withAntigravityInstalled(true, () => {
+			const agyModels = modelCatalog().models.filter((m) => m.provider === "antigravity");
+			assert.deepEqual(agyModels.map((m) => m.id), ["gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon"]);
+			for (const entry of agyModels) {
+				assert.equal(entry.cost, null);
+				assert.equal(entry.contextWindow, null);
+				assert.equal(entry.maxTokens, null);
+			}
+		});
+	});
+
+	it("catalogContextLimits() never advertises placeholder Antigravity limits", () => {
+		withAntigravityInstalled(true, () => {
+			assert.equal(catalogContextLimits().has("antigravity:gemini-4-neon"), false);
+		});
+	});
+
+	it('piEngineForSpec({ provider: "antigravity", id: "gemini-4-neon" }) resolves default medium thinking', () => {
+		const engine = piEngineForSpec({ provider: "antigravity", id: "gemini-4-neon" });
+		assert.equal(engine.model.provider, "antigravity");
+		assert.equal(engine.model.id, "gemini-4-neon");
+		assert.equal(engine.level, "medium");
+	});
+
+	it('providerKeyPresent("antigravity") requires both explicit opt-in and executable presence', () => {
+		withAntigravityInstalled(true, () => assert.equal(providerKeyPresent("antigravity"), true));
+		withAntigravityInstalled(false, () => assert.equal(providerKeyPresent("antigravity"), false));
+		withAntigravityInstalled(true, () => {
+			assert.equal(providerKeyPresent("antigravity"), false);
+			assert.equal(catalogProviders().find((p) => p.id === "antigravity")?.keyPresent, false);
+			assert(!modelCatalog().models.some((m) => m.provider === "antigravity"));
+			assert.equal(validateChatSettings({ model: { provider: "antigravity", id: "gemini-4-neon" } }).ok, false);
 		}, false);
 	});
 });
