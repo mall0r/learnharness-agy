@@ -21,6 +21,11 @@ import {
 	type SpawnAntigravity,
 	type SpawnAntigravityOptions,
 } from "../src/agent/antigravity/provider.ts";
+import {
+	buildMissingQuestionRecoveryPrompt,
+	buildSystemPromptAppend,
+	toAntigravityInput,
+} from "../src/agent/antigravity/transcript.ts";
 import { needsSendToUser } from "../src/agent/tools/send-to-user.ts";
 import { subscriptionLabel } from "../src/core/prices.ts";
 import { isProviderKeyRefusal, providerKeyMissing, sanitizeUserSettings } from "../src/core/settings.ts";
@@ -59,6 +64,7 @@ type FakeAcpContext = {
 	readonly cancelled: boolean;
 	readonly onCancel: Promise<void>;
 	readonly killSignal: AbortSignal;
+	readonly promptIndex: number;
 };
 
 type FakeAcpBehavior = {
@@ -97,6 +103,7 @@ function createFakeAcpChild(behavior: FakeAcpBehavior): ChildProcessWithoutNullS
 	let mcpServers: FakeMcpServer[] = [];
 	let modelId = "";
 	let cancelled = false;
+	let promptCount = 0;
 	let resolveCancel!: () => void;
 	const onCancel = new Promise<void>((resolve) => { resolveCancel = resolve; });
 
@@ -139,6 +146,7 @@ function createFakeAcpChild(behavior: FakeAcpBehavior): ChildProcessWithoutNullS
 			return;
 		}
 		if (method === "session/prompt" && id !== undefined) {
+			const promptIndex = ++promptCount;
 			const ctx: FakeAcpContext = {
 				send,
 				sendRaw,
@@ -184,6 +192,7 @@ function createFakeAcpChild(behavior: FakeAcpBehavior): ChildProcessWithoutNullS
 				get cancelled() { return cancelled; },
 				onCancel,
 				killSignal: killController.signal,
+				promptIndex,
 			};
 
 			void behavior.onPrompt(
@@ -411,6 +420,10 @@ test("ACP + MCP bridges sequential tool calls on ONE live session, enforces Bear
 		spawns++;
 		return createFakeAcpChild({
 			async onPrompt(_params, ctx) {
+				if (ctx.promptIndex > 1) {
+					ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "[NO_TOOL]" } } } });
+					return { stopReason: "end_turn" };
+				}
 				ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "usage_update", used: 5000, size: 1_048_576 } } });
 
 				// Verify unauthenticated HTTP request to the loopback MCP bridge gets 401.
@@ -544,6 +557,10 @@ test("Parked ACP session retires cleanly on idle timeout and falls back to fresh
 					}
 					return;
 				}
+				if (ctx.promptIndex > 1) {
+					ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "[NO_TOOL]" } } } });
+					return { stopReason: "end_turn" };
+				}
 				replaySeen = params.prompt.map((b) => (b as { text?: string }).text ?? "").join("\n");
 				ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Replayed cleanly!" } } } });
 				return { stopReason: "end_turn", usage: { inputTokens: 500, outputTokens: 20, totalTokens: 520 } };
@@ -600,6 +617,10 @@ test("MCP cancellation (notifications/cancelled) while parked retires cleanly an
 					} finally {
 						await mcp.close();
 					}
+					return { stopReason: "end_turn" };
+				}
+				if (ctx.promptIndex > 1) {
+					ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "[NO_TOOL]" } } } });
 					return { stopReason: "end_turn" };
 				}
 				ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Recovered after cancel" } } } });
@@ -716,4 +737,269 @@ test("Antigravity contracts, settings, refusal, model DTOs, and send_to_user rou
 	assert.equal(needsSendToUser(opus), true);
 	assert.equal(needsSendToUser(sonnet), true);
 	assert.equal(needsSendToUser(neon), false);
+});
+
+test("Antigravity transcript uses mcp_learnharness_* tool names on replay and reinforces question tool delivery", () => {
+	const singleCtx = normalizeContext({
+		systemPrompt: "Teach clearly.",
+		tools: [],
+		messages: [{ role: "user", content: "Hello", timestamp: 1 }],
+	});
+	const single = toAntigravityInput(singleCtx.messages);
+	assert.deepEqual(single.promptBlocks, [{ type: "text", text: "Hello" }]);
+	const noQuestionAppend = buildSystemPromptAppend("Teach clearly.", [tools[0]!]);
+	assert.match(noQuestionAppend, /`lookup` -> `mcp_learnharness_lookup`/);
+	assert.doesNotMatch(noQuestionAppend, /does NOT display a question card/);
+
+	const questionAppend = buildSystemPromptAppend("Teach clearly.", tools);
+	assert.match(questionAppend, /`quiz` -> `mcp_learnharness_quiz`/);
+	assert.match(questionAppend, /does NOT display a question card/);
+
+	const replayCtx = normalizeContext({
+		systemPrompt: "Teach clearly.",
+		tools,
+		messages: [
+			{ role: "user", content: "Start", timestamp: 1 },
+			{
+				role: "assistant",
+				api: "antigravity-cli",
+				provider: "antigravity",
+				model: "gemini-4-neon",
+				content: [
+					{ type: "toolCall", id: "c1", name: "quiz", arguments: { prompt: "Q1" } },
+					{ type: "toolCall", id: "c2", name: "retired_tool", arguments: {} },
+				],
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				stopReason: "toolUse",
+				timestamp: 2,
+			},
+			{ role: "toolResult", toolCallId: "c1", toolName: "quiz", content: [{ type: "text", text: "A1" }], isError: false, timestamp: 3 },
+			{ role: "toolResult", toolCallId: "c2", toolName: "retired_tool", content: [{ type: "text", text: "OK" }], isError: false, timestamp: 4 },
+		],
+	});
+	const replay = toAntigravityInput(replayCtx.messages);
+	const replayText = replay.promptBlocks.map((b) => (b.type === "text" ? b.text : "")).join("\n");
+	assert.match(replayText, /\[tool call mcp_learnharness_quiz\]/);
+	assert.match(replayText, /\[tool result mcp_learnharness_quiz\]/);
+	assert.match(replayText, /\[tool call retired_tool\]/);
+	assert.match(replayText, /invoke any required mcp_learnharness_\* tool in this turn/);
+	assert.match(buildMissingQuestionRecoveryPrompt(["lookup", "quiz"]), /mcp_learnharness_quiz/);
+});
+
+test("Warm ACP recovery catches dropped quiz calls on the same live session while preserving streamed prose", async () => {
+	let spawns = 0;
+	let seenRecoveryPrompt = "";
+
+	const spawnFake: SpawnAntigravity = () => {
+		spawns++;
+		return createFakeAcpChild({
+			async onPrompt(params, ctx) {
+				if (ctx.promptIndex === 1) {
+					ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "usage_update", used: 4000, size: 1_048_576 } } });
+					ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Planning quiz." } } } });
+					ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Verifique essa regra no caso abaixo." } } } });
+					return {
+						stopReason: "end_turn",
+						usage: { inputTokens: 1_000, cachedReadTokens: 200, cachedWriteTokens: 0, outputTokens: 100, thoughtTokens: 40, totalTokens: 1_300 },
+					};
+				}
+				seenRecoveryPrompt = params.prompt.map((b) => (b as { text?: string }).text ?? "").join("\n");
+				// Any extra thinking/text emitted during recovery prompt must not leak into step1!
+				ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Oops, sending quiz." } } } });
+				ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Sending quiz now." } } } });
+				assert.equal(await ctx.requestPermission("mcp_learnharness_quiz"), "allow");
+				const mcp = await ctx.connectMcp();
+				try {
+					const answer = await mcp.client.callTool({ name: "quiz", arguments: { prompt: "What happens here?" } });
+					assert.equal((answer.content as Array<{ text?: string }>)[0]?.text, "Infinite loop");
+					ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Exatamente!" } } } });
+					return {
+						stopReason: "end_turn",
+						usage: { inputTokens: 150, cachedReadTokens: 1_100, cachedWriteTokens: 0, outputTokens: 30, thoughtTokens: 10, totalTokens: 1_280 },
+					};
+				} finally {
+					await mcp.close();
+				}
+			},
+		});
+	};
+
+	const streamFn = createAntigravityStream(() => "/fake/agy", spawnFake);
+	const sessionId = "chat_recover_quiz";
+	const baseMessages: Message[] = [{ role: "user", content: "Continue.", timestamp: 1 }];
+
+	const step1 = await streamFn(neon, normalizeContext({ systemPrompt: "Teach.", tools, messages: baseMessages }), { sessionId, reasoning: "high" }).result();
+	assert.equal(step1.stopReason, "toolUse");
+	assert.deepEqual(step1.content.map((b) => b.type), ["thinking", "text", "toolCall"]);
+	assert.deepEqual(step1.content[1], { type: "text", text: "Verifique essa regra no caso abaixo." });
+	const call = step1.content[2];
+	assert.ok(call?.type === "toolCall" && call.name === "quiz");
+	assert.equal(step1.usage.input, 1_000);
+	assert.equal(step1.usage.cacheRead, 200);
+	assert.equal(step1.usage.output, 100);
+	assert.equal((step1.usage as { reasoning?: number }).reasoning, 40);
+	assert.match(seenRecoveryPrompt, /mcp_learnharness_quiz/);
+
+	const step2 = await streamFn(
+		neon,
+		normalizeContext({
+			systemPrompt: "Teach.",
+			tools,
+			messages: [
+				...baseMessages,
+				step1,
+				{ role: "toolResult", toolCallId: call.id, toolName: "quiz", content: [{ type: "text", text: "Infinite loop" }], isError: false, timestamp: 2 },
+			],
+		}),
+		{ sessionId, reasoning: "high" },
+	).result();
+
+	assert.equal(spawns, 1, "must recover and continue on the SAME live ACP session");
+	assert.equal(step2.stopReason, "stop");
+	assert.deepEqual(step2.content, [{ type: "text", text: "Exatamente!" }]);
+	assert.equal(step2.usage.cacheRead, 1_100);
+});
+
+test("Warm ACP recovery keeps legitimate prose-only [NO_TOOL] turns clean and sums usage", async () => {
+	let promptsSeen = 0;
+	const spawnFake: SpawnAntigravity = () => createFakeAcpChild({
+		async onPrompt(_params, ctx) {
+			promptsSeen++;
+			if (ctx.promptIndex === 1) {
+				ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Aqui está a explicação." } } } });
+				return {
+					stopReason: "end_turn",
+					usage: { inputTokens: 1_000, cachedReadTokens: 0, cachedWriteTokens: 0, outputTokens: 80, thoughtTokens: 20, totalTokens: 1_080 },
+				};
+			}
+			ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "[NO_TOOL]" } } } });
+			return {
+				stopReason: "end_turn",
+				usage: { inputTokens: 100, cachedReadTokens: 900, cachedWriteTokens: 0, outputTokens: 10, thoughtTokens: 5, totalTokens: 1_010 },
+			};
+		},
+	});
+
+	const res = await createAntigravityStream(() => "/fake/agy", spawnFake)(
+		neon,
+		normalizeContext({ systemPrompt: "Teach.", tools, messages: [{ role: "user", content: "Explain.", timestamp: 1 }] }),
+		{ sessionId: "chat_no_tool" },
+	).result();
+
+	assert.equal(promptsSeen, 2);
+	assert.equal(res.stopReason, "stop");
+	assert.deepEqual(res.content, [{ type: "text", text: "Aqui está a explicação." }]);
+	assert.equal(res.usage.input, 1_100);
+	assert.equal(res.usage.cacheRead, 900);
+	assert.equal(res.usage.output, 90);
+	assert.equal((res.usage as { reasoning?: number }).reasoning, 25);
+	assert.equal(res.usage.totalTokens, 2_090);
+});
+
+test("Warm ACP recovery skips when only non-question tools exist or right after plan_init", async () => {
+	// 1. Non-question tool only (lookup)
+	let promptsNonQuestion = 0;
+	const resNonQuestion = await createAntigravityStream(() => "/fake/agy", () => createFakeAcpChild({
+		async onPrompt(_params, ctx) {
+			promptsNonQuestion++;
+			ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done lookup." } } } });
+			return { stopReason: "end_turn", usage: { inputTokens: 50, outputTokens: 10, totalTokens: 60 } };
+		},
+	}))(
+		neon,
+		normalizeContext({ systemPrompt: "Teach.", tools: [tools[0]!], messages: [{ role: "user", content: "Look up.", timestamp: 1 }] }),
+	).result();
+	assert.equal(resNonQuestion.stopReason, "stop");
+	assert.equal(promptsNonQuestion, 1);
+
+	// 2. Right after plan_init (live continuation + replay tail)
+	const planTool = { name: "plan_init", description: "Init plan", parameters: { type: "object", properties: {} } };
+	const toolsWithPlan = [...tools, planTool];
+	let promptsLivePlan = 0;
+	const streamLivePlan = createAntigravityStream(() => "/fake/agy", () => createFakeAcpChild({
+		async onPrompt(_params, ctx) {
+			promptsLivePlan++;
+			assert.equal(await ctx.requestPermission("mcp_learnharness_plan_init"), "allow");
+			const mcp = await ctx.connectMcp();
+			try {
+				await mcp.client.callTool({ name: "plan_init", arguments: {} });
+				ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Confirma este plano?" } } } });
+				return { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 } };
+			} finally {
+				await mcp.close();
+			}
+		},
+	}));
+	const sessionId = "chat_plan_init";
+	const m0: Message[] = [{ role: "user", content: "Plan my lesson.", timestamp: 1 }];
+	const p1 = await streamLivePlan(neon, normalizeContext({ systemPrompt: "Teach.", tools: toolsWithPlan, messages: m0 }), { sessionId }).result();
+	const planCall = p1.content[0];
+	assert.ok(planCall?.type === "toolCall" && planCall.name === "plan_init");
+	const p2 = await streamLivePlan(
+		neon,
+		normalizeContext({
+			systemPrompt: "Teach.",
+			tools: toolsWithPlan,
+			messages: [...m0, p1, { role: "toolResult", toolCallId: planCall.id, toolName: "plan_init", content: [{ type: "text", text: "Plan saved" }], isError: false, timestamp: 2 }],
+		}),
+		{ sessionId },
+	).result();
+	assert.equal(p2.stopReason, "stop");
+	assert.equal(promptsLivePlan, 1);
+
+	let promptsReplayPlan = 0;
+	const pReplay = await createAntigravityStream(() => "/fake/agy", () => createFakeAcpChild({
+		async onPrompt(_params, ctx) {
+			promptsReplayPlan++;
+			ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Confirma este plano?" } } } });
+			return { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 } };
+		},
+	}))(
+		neon,
+		normalizeContext({
+			systemPrompt: "Teach.",
+			tools: toolsWithPlan,
+			messages: [...m0, p1, { role: "toolResult", toolCallId: planCall.id, toolName: "plan_init", content: [{ type: "text", text: "Plan saved" }], isError: false, timestamp: 2 }],
+		}),
+	).result();
+	assert.equal(pReplay.stopReason, "stop");
+	assert.equal(promptsReplayPlan, 1);
+});
+
+test("Warm ACP recovery preserves Prompt 1 prose cleanly if Prompt 2 errors or exits unexpectedly", async () => {
+	const rpcErrRes = await createAntigravityStream(() => "/fake/agy", () => createFakeAcpChild({
+		async onPrompt(_params, ctx) {
+			if (ctx.promptIndex === 1) {
+				ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Explicação preservada (erro)." } } } });
+				return { stopReason: "end_turn", usage: { inputTokens: 250, outputTokens: 30, totalTokens: 280 } };
+			}
+			throw new Error("transient failure during check");
+		},
+	}))(
+		neon,
+		normalizeContext({ systemPrompt: "Teach.", tools, messages: [{ role: "user", content: "Hi", timestamp: 1 }] }),
+	).result();
+	assert.equal(rpcErrRes.stopReason, "stop");
+	assert.deepEqual(rpcErrRes.content, [{ type: "text", text: "Explicação preservada (erro)." }]);
+	assert.equal(rpcErrRes.usage.totalTokens, 280);
+
+	const crashRes = await createAntigravityStream(() => "/fake/agy", () => {
+		let ref: ChildProcessWithoutNullStreams;
+		ref = createFakeAcpChild({
+			async onPrompt(_params, ctx) {
+				if (ctx.promptIndex === 1) {
+					ctx.send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Explicação preservada (crash)." } } } });
+					return { stopReason: "end_turn", usage: { inputTokens: 300, outputTokens: 25, totalTokens: 325 } };
+				}
+				ref.kill();
+			},
+		});
+		return ref;
+	})(
+		neon,
+		normalizeContext({ systemPrompt: "Teach.", tools, messages: [{ role: "user", content: "Hi", timestamp: 1 }] }),
+	).result();
+	assert.equal(crashRes.stopReason, "stop");
+	assert.deepEqual(crashRes.content, [{ type: "text", text: "Explicação preservada (crash)." }]);
+	assert.equal(crashRes.usage.totalTokens, 325);
 });

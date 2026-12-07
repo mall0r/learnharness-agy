@@ -19,6 +19,7 @@ import {
 	type ToolCall,
 	type ToolResultMessage,
 	type TranscriptContext,
+	type Usage,
 } from "@earendil-works/pi-ai";
 
 import { externalCliEnv } from "../../core/auth-env.ts";
@@ -35,7 +36,12 @@ import {
 	type AntigravityPendingToolCall,
 	type AntigravityToolBridge,
 } from "./mcp-bridge.ts";
-import { buildSystemPromptAppend, toAntigravityInput } from "./transcript.ts";
+import {
+	buildMissingQuestionRecoveryPrompt,
+	buildSystemPromptAppend,
+	isInteractiveQuestionTool,
+	toAntigravityInput,
+} from "./transcript.ts";
 
 export { getAntigravityBinary } from "./binary.ts";
 export { ANTIGRAVITY_API } from "../../core/contracts/antigravity.ts";
@@ -172,6 +178,58 @@ function tokenCount(value: unknown): number {
 	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
+function extractAcpUsage(usage: AcpPromptResult["usage"]): Usage {
+	// Verified live on agy acp 1.5.25:
+	// - inputTokens already excludes cachedReadTokens
+	// - outputTokens already includes thoughtTokens
+	// - totalTokens = inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens
+	const input = tokenCount(usage?.inputTokens);
+	const cacheRead = tokenCount(usage?.cachedReadTokens);
+	const cacheWrite = tokenCount(usage?.cachedWriteTokens);
+	const output = tokenCount(usage?.outputTokens);
+	const reasoning = tokenCount(usage?.thoughtTokens);
+	return {
+		input,
+		output,
+		...(reasoning > 0 ? { reasoning } : {}),
+		cacheRead,
+		cacheWrite,
+		totalTokens: input + cacheRead + cacheWrite + output,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+}
+
+function addUsages(a: Usage, b: Usage): Usage {
+	const input = a.input + b.input;
+	const output = a.output + b.output;
+	const cacheRead = a.cacheRead + b.cacheRead;
+	const cacheWrite = a.cacheWrite + b.cacheWrite;
+	const reasoning = (a.reasoning ?? 0) + (b.reasoning ?? 0);
+	return {
+		input,
+		output,
+		...(reasoning > 0 ? { reasoning } : {}),
+		cacheRead,
+		cacheWrite,
+		totalTokens: input + cacheRead + cacheWrite + output,
+		cost: {
+			input: a.cost.input + b.cost.input,
+			output: a.cost.output + b.cost.output,
+			cacheRead: a.cost.cacheRead + b.cost.cacheRead,
+			cacheWrite: a.cost.cacheWrite + b.cost.cacheWrite,
+			total: a.cost.total + b.cost.total,
+		},
+	};
+}
+
+function trailingResolvedToolNames(messages: readonly Message[]): Set<string> {
+	const assistantIndex = messages.findLastIndex((message) => message.role === "assistant");
+	if (assistantIndex < 0) return new Set();
+	const trailing = messages.slice(assistantIndex + 1);
+	if (trailing.length === 0 || !trailing.every((message) => message.role === "toolResult")) return new Set();
+	return new Set(trailing.map((message) => message.toolName));
+}
+
 function formatAntigravityError(error: unknown, stderr = ""): string {
 	if (error instanceof AcpRpcError) {
 		const detail = sanitizeDetail(error.message);
@@ -225,6 +283,16 @@ class AntigravityTurn {
 
 	getMessage(): AssistantMessage {
 		return this.output;
+	}
+
+	hasVisibleText(): boolean {
+		return this.output.content.some((block) => block.type === "text" && block.text.trim().length > 0);
+	}
+
+	addUsage(extra: Usage): void {
+		if (!this.finished) {
+			this.output.usage = addUsages(this.output.usage, extra);
+		}
 	}
 
 	setContextWindow(tokens: number | undefined): void {
@@ -301,25 +369,7 @@ class AntigravityTurn {
 			return;
 		}
 
-		// Verified live on agy acp 1.5.25:
-		// - inputTokens already excludes cachedReadTokens
-		// - outputTokens already includes thoughtTokens
-		// - totalTokens = inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens
-		const usage = result.usage;
-		const input = tokenCount(usage?.inputTokens);
-		const cacheRead = tokenCount(usage?.cachedReadTokens);
-		const cacheWrite = tokenCount(usage?.cachedWriteTokens);
-		const output = tokenCount(usage?.outputTokens);
-		const reasoning = tokenCount(usage?.thoughtTokens);
-		this.output.usage = {
-			input,
-			output,
-			...(reasoning > 0 ? { reasoning } : {}),
-			cacheRead,
-			cacheWrite,
-			totalTokens: input + cacheRead + cacheWrite + output,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		};
+		this.output.usage = addUsages(this.output.usage, extractAcpUsage(result.usage));
 
 		const stopReason: Extract<StopReason, "stop" | "length"> = rawStop === "max_tokens" ? "length" : "stop";
 		this.output.stopReason = stopReason;
@@ -344,7 +394,7 @@ class AntigravityTurn {
 		this.stream.push({ type: "start", partial: this.output });
 	}
 
-	private closeOpenBlock(): void {
+	closeOpenBlock(): void {
 		if (!this.openBlock) return;
 		const { type, index } = this.openBlock;
 		const block = this.output.content[index];
@@ -367,6 +417,11 @@ class AntigravityProcess implements LiveAntigravitySession {
 	private workerOwner: AbortSignal | undefined;
 	private stopping = false;
 	private cleanedUp = false;
+	private recoveringQuestion = false;
+	private questionRecoveryAttempted = false;
+	private lastResolvedToolNames: Set<string>;
+	private pendingRecoveryBaseUsage: Usage | undefined;
+	private pendingPreRecoveryResult: AcpPromptResult | undefined;
 
 	constructor(
 		private readonly bridge: AntigravityToolBridge | undefined,
@@ -377,7 +432,10 @@ class AntigravityProcess implements LiveAntigravitySession {
 		readonly sessionId: string | undefined,
 		private readonly configuration: unknown,
 		private conversation: unknown[],
-	) {}
+		initialResolvedToolNames: Set<string>,
+	) {
+		this.lastResolvedToolNames = initialResolvedToolNames;
+	}
 
 	async start(
 		child: ChildProcessWithoutNullStreams,
@@ -392,10 +450,10 @@ class AntigravityProcess implements LiveAntigravitySession {
 				return harnessName !== null && this.declaredTools.has(harnessName);
 			},
 			onThoughtChunk: (text) => {
-				if (!this.stopping) this.turn.pushThinking(text);
+				if (!this.stopping && !this.recoveringQuestion) this.turn.pushThinking(text);
 			},
 			onMessageChunk: (text) => {
-				if (!this.stopping) this.turn.pushText(text);
+				if (!this.stopping && !this.recoveringQuestion) this.turn.pushText(text);
 			},
 			onUsageUpdate: ({ size }) => {
 				if (size !== undefined) {
@@ -411,7 +469,15 @@ class AntigravityProcess implements LiveAntigravitySession {
 			onClose: (code, stderr) => {
 				if (stderr.trim()) console.error("Antigravity CLI stderr:", stderr.trim());
 				if (!this.turn.finished && !this.stopping) {
-					this.turn.fail(formatAntigravityError(new Error(`Antigravity CLI exited with code ${code}`), stderr), "error");
+					if (this.pendingPreRecoveryResult) {
+						const fallback = this.pendingPreRecoveryResult;
+						this.pendingPreRecoveryResult = undefined;
+						this.pendingRecoveryBaseUsage = undefined;
+						this.recoveringQuestion = false;
+						this.turn.finishPrompt(fallback);
+					} else {
+						this.turn.fail(formatAntigravityError(new Error(`Antigravity CLI exited with code ${code}`), stderr), "error");
+					}
 				}
 				removeLiveSession(this);
 				this.setSignal(undefined);
@@ -436,11 +502,54 @@ class AntigravityProcess implements LiveAntigravitySession {
 			await this.client.setModel(this.acpSessionId, modelId);
 			if (this.stopping) return;
 
-			const result = await this.client.prompt(this.acpSessionId, promptBlocks);
+			let currentResult = await this.client.prompt(this.acpSessionId, promptBlocks);
+			while (!this.stopping && !this.turn.finished && this.shouldRecoverMissingQuestion(currentResult)) {
+				const preRecoveryResult = currentResult;
+				const firstUsage = extractAcpUsage(preRecoveryResult.usage);
+				this.questionRecoveryAttempted = true;
+				this.recoveringQuestion = true;
+				this.pendingRecoveryBaseUsage = firstUsage;
+				this.pendingPreRecoveryResult = preRecoveryResult;
+				this.turn.closeOpenBlock();
+
+				let recoveryResult: AcpPromptResult;
+				try {
+					recoveryResult = await this.client.prompt(this.acpSessionId, [
+						{ type: "text", text: buildMissingQuestionRecoveryPrompt(this.declaredTools) },
+					]);
+				} catch (recoveryError) {
+					this.recoveringQuestion = false;
+					if (this.stopping) return;
+					if (!this.turn.finished && this.pendingRecoveryBaseUsage) {
+						// Prompt #1 already streamed valid prose; preserve it if the optional check errors.
+						this.pendingRecoveryBaseUsage = undefined;
+						this.pendingPreRecoveryResult = undefined;
+						currentResult = preRecoveryResult;
+						break;
+					}
+					throw recoveryError;
+				}
+
+				this.recoveringQuestion = false;
+				if (this.stopping) return;
+
+				if (!this.turn.finished && this.pendingRecoveryBaseUsage) {
+					const recoveryStop = typeof recoveryResult.stopReason === "string" ? recoveryResult.stopReason : "end_turn";
+					this.pendingRecoveryBaseUsage = undefined;
+					this.pendingPreRecoveryResult = undefined;
+					if (recoveryStop === "cancelled" || recoveryStop === "refusal") {
+						currentResult = preRecoveryResult;
+						break;
+					}
+					this.turn.addUsage(firstUsage);
+				}
+				currentResult = recoveryResult;
+			}
+
 			if (this.stopping) return;
 
 			if (!this.turn.finished) {
-				this.turn.finishPrompt(result);
+				this.turn.finishPrompt(currentResult);
 			}
 			this.kill();
 		} catch (error) {
@@ -495,6 +604,11 @@ class AntigravityProcess implements LiveAntigravitySession {
 		const admitted = this.admitted;
 		this.admitted = [];
 		this.toolCallIds = [];
+		this.lastResolvedToolNames = new Set(admitted.map((call) => call.name));
+		this.questionRecoveryAttempted = false;
+		this.recoveringQuestion = false;
+		this.pendingRecoveryBaseUsage = undefined;
+		this.pendingPreRecoveryResult = undefined;
 		this.conversation = structuredClone(conversationForReuse(messages));
 		this.turn = turn;
 		this.turn.setContextWindow(this.contextWindow);
@@ -526,10 +640,26 @@ class AntigravityProcess implements LiveAntigravitySession {
 		this.cleanup();
 	}
 
+	private shouldRecoverMissingQuestion(result: AcpPromptResult): boolean {
+		const rawStop = typeof result.stopReason === "string" ? result.stopReason : "end_turn";
+		return rawStop === "end_turn"
+			&& !this.questionRecoveryAttempted
+			&& this.bridge !== undefined
+			&& [...this.declaredTools].some(isInteractiveQuestionTool)
+			&& this.turn.hasVisibleText()
+			&& !this.lastResolvedToolNames.has("plan_init");
+	}
+
 	private admitPendingCalls(): void {
 		if (this.stopping || this.turn.finished || !this.bridge) return;
 		const calls = this.bridge.takeUnclaimedCalls();
 		if (calls.length === 0) return;
+		this.recoveringQuestion = false;
+		if (this.pendingRecoveryBaseUsage) {
+			this.turn.addUsage(this.pendingRecoveryBaseUsage);
+			this.pendingRecoveryBaseUsage = undefined;
+		}
+		this.pendingPreRecoveryResult = undefined;
 		this.admitted = calls;
 		this.toolCallIds = calls.map((call) => call.id);
 		this.turn.admitToolCalls(calls);
@@ -676,6 +806,7 @@ async function startAntigravitySession(
 		options?.sessionId,
 		configuration,
 		structuredClone(conversationForReuse(context.messages)),
+		trailingResolvedToolNames(context.messages),
 	);
 	await processRef.start(child, cliModel, systemPromptAppend, input.promptBlocks, options?.signal);
 }
